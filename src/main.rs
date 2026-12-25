@@ -5,6 +5,7 @@ mod discovery;
 mod engine;
 mod i18n;
 mod input;
+mod keymap;
 mod layout;
 mod layout_canvas;
 mod net;
@@ -30,7 +31,7 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tls::install_crypto_provider();
     let args = Args::parse();
     if args.server || args.connect.is_some() {
         return run_headless(args);

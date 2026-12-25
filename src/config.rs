@@ -42,7 +42,12 @@ impl Config {
                 cfg.pair_code = new_pair_code();
                 cfg.save()?;
             }
+            let migrated = !cfg.layout.free;
+            cfg.layout.migrate_grid();
             cfg.ensure_local_screen();
+            if migrated {
+                cfg.save()?;
+            }
             return Ok(cfg);
         }
         let mut cfg = Config {
@@ -104,8 +109,9 @@ impl Config {
             os: crate::platform::os_name().into(),
             col: 0,
             row: 0,
+            x: 0,
+            y: 0,
         });
-        self.layout.normalize_positions();
         self.layout.rebuild_links();
     }
 }

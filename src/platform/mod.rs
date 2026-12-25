@@ -24,6 +24,11 @@ pub fn screen_size() -> (u32, u32) {
     sys::screen_size()
 }
 
+/// 提前准备注入用的系统资源（Linux 的虚拟设备）。
+pub fn prepare() -> Result<()> {
+    sys::prepare()
+}
+
 pub fn start_capture(tx: mpsc::UnboundedSender<InputEvent>) -> Result<CaptureHandle> {
     sys::start_capture(tx)
 }
@@ -34,10 +39,6 @@ pub fn inject(event: InputEvent) -> Result<()> {
 
 pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
     sys::warp_cursor(x, y)
-}
-
-pub fn set_local_cursor_visible(visible: bool) -> Result<()> {
-    sys::set_local_cursor_visible(visible)
 }
 
 pub fn grab_local_input(grab: bool) -> Result<()> {

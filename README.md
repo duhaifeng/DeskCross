@@ -20,7 +20,7 @@ Ubuntu 上当前用户需要能读写输入设备。如果提示权限不足，�
 sudo usermod -aG input "$USER"
 ```
 
-macOS 需要在系统设置里允许 DeskCross 使用辅助功能。Windows 一般可直接运行；若杀毒软件拦截键鼠钩子，需要允许本程序。
+macOS 需要在系统设置里允许 DeskCross 使用“辅助功能”和“输入监控”。Windows 一般可直接运行；若杀毒软件拦截键鼠钩子，需要允许本程序。
 
 ## 打包
 

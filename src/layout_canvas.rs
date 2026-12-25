@@ -5,20 +5,18 @@ use crate::style;
 use iced::widget::canvas::{self, gradient, Action, Frame, Path, Program, Stroke, Text};
 use iced::{mouse, Color, Point, Rectangle, Renderer, Size, Theme, Vector};
 
-const TILE_W: f32 = 184.0;
-const TILE_H: f32 = 126.0;
+const TILE_W: f32 = crate::layout::TILE_W as f32;
+const TILE_H: f32 = crate::layout::TILE_H as f32;
 /// 显示器屏幕部分的高度，其余是支架
 const SCREEN_H: f32 = 110.0;
-const GAP: f32 = 18.0;
-const PAD: f32 = 36.0;
 
 #[derive(Clone)]
 pub struct Tile {
     pub id: String,
     pub name: String,
     pub os: String,
-    pub col: i32,
-    pub row: i32,
+    pub x: i32,
+    pub y: i32,
     pub local: bool,
     pub online: bool,
 }
@@ -29,8 +27,8 @@ impl Tile {
             id: screen.id.clone(),
             name: screen.name.clone(),
             os: screen.os.clone(),
-            col: screen.col,
-            row: screen.row,
+            x: screen.x,
+            y: screen.y,
             local: screen.id == local_id,
             online,
         }
@@ -45,14 +43,14 @@ pub struct LayoutCanvas {
 impl LayoutCanvas {
     /// 默认让本机屏幕位于画布中央，再叠加用户的平移量。
     fn view_offset(&self, size: Size, pan: Vector) -> Vector {
-        let (col, row) = self
+        let (x, y) = self
             .tiles
             .iter()
             .find(|t| t.local)
-            .map_or((0, 0), |t| (t.col, t.row));
+            .map_or((0, 0), |t| (t.x, t.y));
         Vector::new(
-            pan.x + (size.width - TILE_W) / 2.0 - PAD - col as f32 * (TILE_W + GAP),
-            pan.y + (size.height - TILE_H) / 2.0 - PAD - row as f32 * (TILE_H + GAP),
+            pan.x + (size.width - TILE_W) / 2.0 - x as f32,
+            pan.y + (size.height - TILE_H) / 2.0 - y as f32,
         )
     }
 }
@@ -124,20 +122,13 @@ impl Program<Message> for LayoutCanvas {
                     return Some(Action::request_redraw().and_capture());
                 }
                 let id = state.dragging.take()?;
-                let drop = Point::new(
-                    pos.x - state.grab.x + TILE_W / 2.0,
-                    pos.y - state.grab.y + TILE_H / 2.0,
-                );
-                let (col, row) = snap_cell(drop, view);
+                let x = (pos.x - state.grab.x - view.x).round() as i32;
+                let y = (pos.y - state.grab.y - view.y).round() as i32;
                 // 拖动本机屏幕时抵消居中基准的变化，避免整个画面跳动
                 if let Some(tile) = self.tiles.iter().find(|t| t.id == id && t.local) {
-                    state.pan = state.pan
-                        + Vector::new(
-                            (col - tile.col) as f32 * (TILE_W + GAP),
-                            (row - tile.row) as f32 * (TILE_H + GAP),
-                        );
+                    state.pan = state.pan + Vector::new((x - tile.x) as f32, (y - tile.y) as f32);
                 }
-                Some(Action::publish(Message::MoveScreen { id, col, row }).and_capture())
+                Some(Action::publish(Message::MoveScreen { id, x, y }).and_capture())
             }
             _ => None,
         }
@@ -152,8 +143,8 @@ impl Program<Message> for LayoutCanvas {
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        draw_grid(&mut frame, bounds.size(), state.pan);
         let view = self.view_offset(bounds.size(), state.pan);
+        draw_grid(&mut frame, bounds.size(), view);
         let hover = cursor
             .position_in(bounds)
             .and_then(|p| hit_tile(&self.tiles, p, view, state.dragging.as_deref()));
@@ -196,10 +187,7 @@ impl Program<Message> for LayoutCanvas {
 }
 
 pub fn tile_origin(tile: &Tile, pan: Vector) -> Point {
-    Point::new(
-        PAD + tile.col as f32 * (TILE_W + GAP) + pan.x,
-        PAD + tile.row as f32 * (TILE_H + GAP) + pan.y,
-    )
+    Point::new(tile.x as f32 + pan.x, tile.y as f32 + pan.y)
 }
 
 fn hit_tile<'a>(tiles: &'a [Tile], pos: Point, pan: Vector, skip: Option<&str>) -> Option<&'a Tile> {
@@ -213,12 +201,6 @@ fn hit_tile<'a>(tiles: &'a [Tile], pos: Point, pan: Vector, skip: Option<&str>) 
             && pos.y >= origin.y
             && pos.y <= origin.y + TILE_H
     })
-}
-
-pub fn snap_cell(center: Point, pan: Vector) -> (i32, i32) {
-    let col = ((center.x - pan.x - PAD) / (TILE_W + GAP)).round() as i32;
-    let row = ((center.y - pan.y - PAD) / (TILE_H + GAP)).round() as i32;
-    (col, row)
 }
 
 fn draw_grid(frame: &mut Frame, size: Size, pan: Vector) {
@@ -326,13 +308,13 @@ fn draw_tile(frame: &mut Frame, tile: &Tile, origin: Point, hovered: bool, dragg
 mod tests {
     use super::*;
 
-    fn tile(col: i32, row: i32) -> Tile {
+    fn tile(x: i32, y: i32) -> Tile {
         Tile {
             id: "a".into(),
             name: "a".into(),
             os: "linux".into(),
-            col,
-            row,
+            x,
+            y,
             local: true,
             online: true,
         }
@@ -341,15 +323,8 @@ mod tests {
     #[test]
     fn moved_screen_keeps_absolute_canvas_position() {
         let origin = tile_origin(&tile(0, 0), Vector::ZERO);
-        let moved = tile_origin(&tile(2, 2), Vector::ZERO);
+        let moved = tile_origin(&tile(240, 180), Vector::ZERO);
         assert!(moved.x > origin.x);
         assert!(moved.y > origin.y);
-    }
-
-    #[test]
-    fn snap_uses_absolute_grid() {
-        let origin = tile_origin(&tile(2, 1), Vector::ZERO);
-        let center = Point::new(origin.x + TILE_W / 2.0, origin.y + TILE_H / 2.0);
-        assert_eq!(snap_cell(center, Vector::ZERO), (2, 1));
     }
 }

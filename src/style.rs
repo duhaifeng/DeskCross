@@ -135,17 +135,58 @@ impl Program<Message> for Icon {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        // Logo：与 assets/deskcross.svg 一致，坐标按 256 画布换算
+        if self.page.is_none() {
+            let k = bounds.width / 256.0;
+            let at = |x: f32, y: f32| Point::new(x * k, y * k);
+            let screen = Size::new(128.0 * k, 94.0 * k);
+            frame.fill(
+                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), (58.0 * k).into()),
+                canvas::gradient::Linear::new(Point::ORIGIN, at(256.0, 256.0))
+                    .add_stop(0.0, Color::from_rgb8(139, 123, 255))
+                    .add_stop(1.0, Color::from_rgb8(69, 52, 201)),
+            );
+            frame.fill(
+                &Path::rounded_rectangle(at(38.0, 52.0), screen, (18.0 * k).into()),
+                Color { a: 0.38, ..self.color },
+            );
+            frame.fill(
+                &Path::rounded_rectangle(at(90.0, 108.0), screen, (18.0 * k).into()),
+                self.color,
+            );
+            let pointer = Path::new(|p| {
+                p.move_to(at(124.0, 92.0));
+                for (x, y) in [
+                    (124.0, 184.0),
+                    (147.0, 163.0),
+                    (163.0, 199.0),
+                    (182.0, 191.0),
+                    (166.0, 156.0),
+                    (197.0, 154.0),
+                ] {
+                    p.line_to(at(x, y));
+                }
+                p.close();
+            });
+            frame.fill(&pointer, Color::from_rgb8(42, 31, 143));
+            frame.stroke(
+                &pointer,
+                Stroke {
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                        .with_width(10.0 * k)
+                        .with_color(self.color)
+                },
+            );
+            return vec![frame.into_geometry()];
+        }
         let stroke = Stroke {
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default().with_width(1.6).with_color(self.color)
         };
         let path = Path::new(|p| match self.page {
-            // Logo：两块错开的屏幕
-            None => {
-                p.rounded_rectangle(Point::new(8.0, 10.0), Size::new(16.0, 12.0), 3.0.into());
-                p.rounded_rectangle(Point::new(16.0, 18.0), Size::new(16.0, 12.0), 3.0.into());
-            }
+            None => {}
             Some(Page::Layout) => {
                 p.rounded_rectangle(Point::new(2.0, 3.0), Size::new(14.0, 9.5), 2.0.into());
                 p.move_to(Point::new(9.0, 12.5));
@@ -192,12 +233,6 @@ impl Program<Message> for Icon {
                 }
             }
         });
-        if self.page.is_none() {
-            frame.fill(
-                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), 11.0.into()),
-                ACCENT,
-            );
-        }
         frame.stroke(&path, stroke);
         vec![frame.into_geometry()]
     }

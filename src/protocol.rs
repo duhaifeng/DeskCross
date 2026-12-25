@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// 2：按键码统一为 Linux evdev，鼠标移动传对方屏幕内的坐标。
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 24801;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;

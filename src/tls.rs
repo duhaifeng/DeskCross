@@ -6,6 +6,17 @@ use std::fs;
 use std::sync::Arc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+/// rustls 0.23.48 起 ring 默认 provider 被标为弃用（无后量子算法），
+/// 但 ring 仍是本项目选用的加密后端，目前没有替代构造函数。
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+pub fn install_crypto_provider() {
+    let _ = (*crypto_provider()).clone().install_default();
+}
+
 pub struct Identity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
@@ -47,7 +58,9 @@ impl Identity {
     pub fn acceptor(&self) -> anyhow::Result<TlsAcceptor> {
         let cert = CertificateDer::from(self.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
-        let mut cfg = rustls::ServerConfig::builder()
+        let mut cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .context("unsupported TLS protocol versions")?
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .context("invalid local certificate")?;
@@ -56,7 +69,9 @@ impl Identity {
     }
 
     pub fn connector() -> anyhow::Result<TlsConnector> {
-        let mut cfg = rustls::ClientConfig::builder()
+        let mut cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .context("unsupported TLS protocol versions")?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth();
@@ -104,7 +119,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

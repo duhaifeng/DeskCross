@@ -1,4 +1,4 @@
-use crate::protocol::{DEFAULT_PORT, SERVICE_TYPE};
+use crate::protocol::SERVICE_TYPE;
 use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use parking_lot::Mutex;
@@ -70,8 +70,4 @@ impl Drop for Discovery {
     fn drop(&mut self) {
         let _ = self.daemon.shutdown();
     }
-}
-
-pub fn default_port() -> u16 {
-    DEFAULT_PORT
 }

@@ -51,7 +51,7 @@ pub enum Message {
     SaveGeneral,
     ConnectDiscovered(String, u16),
     SelectScreen(String),
-    MoveScreen { id: String, col: i32, row: i32 },
+    MoveScreen { id: String, x: i32, y: i32 },
     LanguageChanged(LanguagePref),
     Tick,
 }
@@ -155,8 +155,8 @@ impl DeskCross {
                 self.page = Page::Connections;
             }
             Message::SelectScreen(id) => self.selected = Some(id),
-            Message::MoveScreen { id, col, row } => {
-                self.config.layout.move_screen(&id, col, row);
+            Message::MoveScreen { id, x, y } => {
+                self.config.layout.move_screen(&id, x, y);
                 self.selected = Some(id);
                 self.persist();
             }

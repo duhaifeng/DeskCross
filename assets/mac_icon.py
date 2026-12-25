@@ -93,10 +93,10 @@ def write_png(path, width, height, rows):
 
 
 def outside(pixel):
-    red, green, _blue, alpha = pixel
+    _red, green, blue, alpha = pixel
     if alpha == 0:
         return True
-    return green - red < 40
+    return blue - green < 40
 
 
 def clear_background(rows, width, height):
