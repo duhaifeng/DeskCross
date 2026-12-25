@@ -62,6 +62,9 @@ pub struct Config {
     /// 最后一次改布局的电脑 id，时间相同再按 id 定序。
     #[serde(default)]
     pub layout_writer: String,
+    /// 连接页上次填写并连接的地址。
+    #[serde(default)]
+    pub last_server_addr: String,
 }
 
 fn default_true() -> bool {
@@ -103,6 +106,7 @@ impl Config {
             removed: Vec::new(),
             layout_at: 0,
             layout_writer: String::new(),
+            last_server_addr: String::new(),
         };
         cfg.primary_id = cfg.id.clone();
         cfg.ensure_local_screen();
@@ -257,6 +261,7 @@ mod tests {
             removed: Vec::new(),
             layout_at: 0,
             layout_writer: String::new(),
+            last_server_addr: String::new(),
         };
         cfg.layout.screens.push(Screen {
             id: "local".into(),
@@ -373,6 +378,16 @@ mod tests {
         assert!(cfg.adopt_layout(incoming, 30, "zzz"));
         assert_eq!(cfg.layout.screens.iter().find(|screen| screen.id == "mac").unwrap().y, 12);
         assert_eq!(cfg.layout_writer, "zzz");
+    }
+
+    #[test]
+    fn missing_last_server_addr_defaults_to_empty() {
+        let json = r#"{
+            "id":"local","name":"local","port":3333,"clipboard":true,
+            "layout":{"screens":[],"links":[]},"trusted":[]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert!(cfg.last_server_addr.is_empty());
     }
 
     #[test]

@@ -78,16 +78,22 @@ impl DeskCross {
             removed: Vec::new(),
             layout_at: 0,
             layout_writer: String::new(),
+            last_server_addr: String::new(),
         });
         config.ensure_local_screen();
         // 调用 src/config.rs 的 ensure_primary：画布上还在的 primary 继续沿用
         config.ensure_primary();
         let name_input = config.name.clone();
         let port_input = config.port.to_string();
+        let server_addr = if config.last_server_addr.is_empty() {
+            format!("127.0.0.1:{}", crate::protocol::DEFAULT_PORT)
+        } else {
+            config.last_server_addr.clone()
+        };
         (
             Self {
                 config,
-                server_addr: format!("127.0.0.1:{}", crate::protocol::DEFAULT_PORT),
+                server_addr,
                 name_input,
                 port_input,
                 engine: None,
@@ -133,9 +139,13 @@ impl DeskCross {
                 // 调用 src/discovery.rs 的 is_local_target
                 if crate::discovery::is_local_target(&self.server_addr) {
                     self.error = i18n::t(self.lang(), Key::ConnectSelf).into();
-                } else if let Some(engine) = &self.engine {
-                    // 调用 src/engine.rs 的 EngineHandle::connect
-                    engine.connect(self.server_addr.clone());
+                } else {
+                    if let Some(engine) = &self.engine {
+                        // 调用 src/engine.rs 的 EngineHandle::connect
+                        engine.connect(self.server_addr.clone());
+                    }
+                    self.config.last_server_addr = self.server_addr.clone();
+                    self.persist();
                 }
             }
             Message::AddrChanged(v) => self.server_addr = v,
