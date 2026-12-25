@@ -22,7 +22,6 @@ pub struct Config {
     pub id: String,
     pub name: String,
     pub port: u16,
-    pub pair_code: String,
     pub clipboard: bool,
     #[serde(default = "default_true")]
     pub discoverable: bool,
@@ -44,10 +43,6 @@ impl Config {
         if path.exists() {
             let text = fs::read_to_string(&path)?;
             let mut cfg: Config = serde_json::from_str(&text)?;
-            if cfg.pair_code.len() != 6 {
-                cfg.pair_code = new_pair_code();
-                cfg.save()?;
-            }
             let migrated = !cfg.layout.free;
             cfg.layout.migrate_grid();
             if cfg.primary_id.is_empty() {
@@ -66,7 +61,6 @@ impl Config {
                 .and_then(|h| h.into_string().ok())
                 .unwrap_or_else(|| "deskcross".into()),
             port: crate::protocol::DEFAULT_PORT,
-            pair_code: new_pair_code(),
             clipboard: true,
             discoverable: true,
             layout: Layout::default(),
@@ -119,12 +113,6 @@ impl Config {
         }
     }
 
-    pub fn is_trusted(&self, id: &str, fingerprint: &str) -> bool {
-        self.trusted
-            .iter()
-            .any(|p| p.id == id && p.fingerprint == fingerprint)
-    }
-
     pub fn ensure_local_screen(&mut self) {
         let (width, height) = crate::platform::screen_size();
         self.layout.upsert_screen(crate::layout::Screen {
@@ -144,8 +132,4 @@ impl Config {
 
 fn config_path() -> anyhow::Result<PathBuf> {
     Ok(Config::data_dir()?.join("config.json"))
-}
-
-pub fn new_pair_code() -> String {
-    format!("{:06}", rand::random::<u32>() % 1_000_000)
 }

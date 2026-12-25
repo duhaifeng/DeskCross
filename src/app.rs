@@ -15,8 +15,6 @@ use iced::{Alignment, Border, Color, Element, Length, Subscription, Task};
 pub enum Page {
     Layout,
     Connections,
-    Input,
-    Clipboard,
     General,
     Log,
 }
@@ -24,7 +22,6 @@ pub enum Page {
 pub struct DeskCross {
     config: Config,
     server_addr: String,
-    pair_input: String,
     name_input: String,
     port_input: String,
     engine: Option<EngineHandle>,
@@ -42,9 +39,7 @@ pub enum Message {
     Show(Page),
     StartServer,
     StartClient,
-    Stop,
     AddrChanged(String),
-    PairChanged(String),
     NameChanged(String),
     PortChanged(String),
     ClipboardToggled(bool),
@@ -56,6 +51,7 @@ pub enum Message {
     OpenScreenMenu { id: String, x: f32, y: f32 },
     CloseScreenMenu,
     MakePrimary(String),
+    RetryConnection(String),
     ComputerPreferences(String),
     RemoveComputer(String),
     LanguageChanged(LanguagePref),
@@ -68,7 +64,6 @@ impl DeskCross {
             id: "local".into(),
             name: "DeskCross".into(),
             port: crate::protocol::DEFAULT_PORT,
-            pair_code: crate::config::new_pair_code(),
             clipboard: true,
             discoverable: true,
             layout: Default::default(),
@@ -77,14 +72,12 @@ impl DeskCross {
             primary_id: "local".into(),
         });
         config.ensure_local_screen();
-        let pair_input = config.pair_code.clone();
         let name_input = config.name.clone();
         let port_input = config.port.to_string();
         (
             Self {
                 config,
                 server_addr: format!("127.0.0.1:{}", crate::protocol::DEFAULT_PORT),
-                pair_input,
                 name_input,
                 port_input,
                 engine: None,
@@ -123,8 +116,10 @@ impl DeskCross {
             }
             Message::StartClient => {
                 self.error.clear();
+                // 调用 src/discovery.rs 的 normalize_server_addr：只填 IP 时补上默认端口
+                self.server_addr = crate::discovery::normalize_server_addr(self.server_addr.trim());
                 // 调用 src/discovery.rs 的 is_local_target：连本机会先停主机，随后必然失败
-                if crate::discovery::is_local_target(self.server_addr.trim()) {
+                if crate::discovery::is_local_target(&self.server_addr) {
                     self.error = i18n::t(self.lang(), Key::ConnectSelf).into();
                     if self.engine.is_none() {
                         return self.update(Message::StartServer);
@@ -134,9 +129,7 @@ impl DeskCross {
                 if let Some(engine) = self.engine.take() {
                     engine.stop();
                 }
-                let mut cfg = self.config.clone();
-                cfg.pair_code = self.pair_input.trim().to_string();
-                match start_client(cfg, self.server_addr.trim().to_string()) {
+                match start_client(self.config.clone(), self.server_addr.clone()) {
                     Ok(handle) => {
                         self.status = handle.status.borrow().clone();
                         self.engine = Some(handle);
@@ -144,15 +137,7 @@ impl DeskCross {
                     Err(err) => self.error = err.to_string(),
                 }
             }
-            Message::Stop => {
-                if let Some(engine) = self.engine.take() {
-                    engine.stop();
-                }
-                self.status.running = false;
-                self.status.message = "status.stopped".into();
-            }
             Message::AddrChanged(v) => self.server_addr = v,
-            Message::PairChanged(v) => self.pair_input = v,
             Message::NameChanged(v) => self.name_input = v,
             Message::PortChanged(v) => self.port_input = v,
             Message::ClipboardToggled(v) => {
@@ -197,6 +182,50 @@ impl DeskCross {
                 self.selected = Some(id);
                 self.persist();
             }
+            Message::RetryConnection(id) => {
+                self.selected = Some(id.clone());
+                self.screen_menu = None;
+                self.error.clear();
+                if id == self.config.id {
+                    return Task::none();
+                }
+                let online = self.config.layout.screens.iter().any(|screen| {
+                    screen.id == id && self.status.peers.iter().any(|name| name == &screen.name)
+                });
+                if online {
+                    return Task::none();
+                }
+                // 本机仍是主机且还有其他电脑在线时继续监听，避免重试把现有连接拆掉
+                if self.status.role == Some(crate::protocol::Role::Server)
+                    && self.engine.is_some()
+                    && !self.status.peers.is_empty()
+                {
+                    return Task::none();
+                }
+                // 本机已连着主机时，其他屏幕由主机维持，不再改连到某一台电脑
+                if self.status.role == Some(crate::protocol::Role::Client) && self.engine.is_some() {
+                    return Task::none();
+                }
+                if let Some(peer) = self.config.trusted.iter().find(|p| p.id == id) {
+                    if peer.addr.is_empty() {
+                        self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                    } else {
+                        let port = if peer.port == 0 {
+                            crate::protocol::DEFAULT_PORT
+                        } else {
+                            peer.port
+                        };
+                        // 调用 src/discovery.rs 的 format_host_port：IPv6 地址需要方括号
+                        self.server_addr = match peer.addr.parse() {
+                            Ok(ip) => crate::discovery::format_host_port(ip, port),
+                            Err(_) => format!("{}:{port}", peer.addr),
+                        };
+                        return self.update(Message::StartClient);
+                    }
+                } else {
+                    self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                }
+            }
             Message::MakePrimary(id) => {
                 self.selected = Some(id.clone());
                 self.screen_menu = None;
@@ -227,7 +256,6 @@ impl DeskCross {
                             peer.port
                         };
                         self.server_addr = format!("{}:{port}", peer.addr);
-                        self.pair_input = self.config.pair_code.clone();
                         return self.update(Message::StartClient);
                     }
                 } else {
@@ -304,8 +332,6 @@ impl DeskCross {
         let body = match self.page {
             Page::Layout => self.layout_page(),
             Page::Connections => self.connections_page(),
-            Page::Input => self.input_page(),
-            Page::Clipboard => self.clipboard_page(),
             Page::General => self.general_page(),
             Page::Log => self.log_page(),
         };
@@ -333,8 +359,6 @@ impl DeskCross {
         let nav = column![
             nav_item(i18n::t(lang, Key::NavLayout), Page::Layout, self.page),
             nav_item(i18n::t(lang, Key::NavConnections), Page::Connections, self.page),
-            nav_item(i18n::t(lang, Key::NavInput), Page::Input, self.page),
-            nav_item(i18n::t(lang, Key::NavClipboard), Page::Clipboard, self.page),
             nav_item(i18n::t(lang, Key::NavGeneral), Page::General, self.page),
             nav_item(i18n::t(lang, Key::NavLog), Page::Log, self.page),
         ]
@@ -451,32 +475,36 @@ impl DeskCross {
         })
         .width(Length::Fill)
         .height(Length::Fill);
-        let board_body: Element<'_, Message> = if let Some((id, x, y)) = &self.screen_menu {
+        // 画布始终放在 stack 底层，打开菜单时不要换成另一种控件，否则平移状态会被清掉
+        let mut board_body = stack![canvas_view]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if let Some((id, x, y)) = &self.screen_menu {
             let tile = tiles.iter().find(|tile| tile.id == *id);
             let mut menu = column![].spacing(2).padding(6);
             for key in computer_menu_keys(tile.is_some_and(|tile| tile.local)) {
                 let message = match key {
                     Key::MakePrimary => Message::MakePrimary(id.clone()),
+                    Key::RetryConnection => Message::RetryConnection(id.clone()),
                     Key::ComputerPreferences => Message::ComputerPreferences(id.clone()),
                     Key::RemoveComputer => Message::RemoveComputer(id.clone()),
                     _ => continue,
                 };
                 menu = menu.push(menu_item(i18n::t(lang, key), message));
             }
-            stack![
-                canvas_view,
-                mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
-                    .on_press(Message::CloseScreenMenu),
-                pin(opaque(
-                    container(menu).style(|_| panel(Color::from_rgb8(32, 33, 40), style::BORDER, 10.0)),
-                ))
-                .x(*x)
-                .y(*y),
-            ]
-            .into()
-        } else {
-            canvas_view.into()
-        };
+            board_body = board_body
+                .push(
+                    mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
+                        .on_press(Message::CloseScreenMenu),
+                )
+                .push(
+                    pin(opaque(
+                        container(menu).style(|_| panel(Color::from_rgb8(32, 33, 40), style::BORDER, 10.0)),
+                    ))
+                    .x(*x)
+                    .y(*y),
+                );
+        }
         let board = container(board_body)
         .padding(1)
         .width(Length::Fill)
@@ -493,7 +521,7 @@ impl DeskCross {
         .align_y(Alignment::Center);
 
         container(
-            column![header, board, footer]
+            column![header, error_text(lang, &self.error), board, footer]
                 .spacing(16)
                 .padding(24)
                 .width(Length::Fill)
@@ -543,35 +571,14 @@ impl DeskCross {
             }
         }
 
-        let local = row![
-            column![
-                labeled(i18n::t(lang, Key::ComputerName), self.config.name.clone()),
-                labeled(i18n::t(lang, Key::LanAddr), crate::discovery::lan_labels()),
-                labeled(i18n::t(lang, Key::Port), self.config.port.to_string()),
-                labeled(i18n::t(lang, Key::Connected), peers),
-            ]
-            .spacing(10)
-            .width(Length::Fill),
-            container(
-                column![
-                    text(i18n::t(lang, Key::PairCode)).size(12).color(style::MUTED),
-                    text(&self.config.pair_code)
-                        .size(30)
-                        .font(style::BOLD)
-                        .color(style::ACCENT_TEXT),
-                ]
-                .spacing(4)
-                .align_x(Alignment::Center),
-            )
-            .padding([12, 24])
-            .style(|_| panel(
-                Color { a: 0.12, ..style::ACCENT },
-                Color { a: 0.45, ..style::ACCENT },
-                12.0,
-            )),
+        let local = column![
+            labeled(i18n::t(lang, Key::ComputerName), self.config.name.clone()),
+            labeled(i18n::t(lang, Key::LanAddr), crate::discovery::lan_labels()),
+            labeled(i18n::t(lang, Key::Port), self.config.port.to_string()),
+            labeled(i18n::t(lang, Key::Connected), peers),
         ]
-        .spacing(16)
-        .align_y(Alignment::Center);
+        .spacing(10)
+        .width(Length::Fill);
 
         page_shell(
             i18n::t(lang, Key::NavConnections),
@@ -580,37 +587,10 @@ impl DeskCross {
                 error_text(lang, &self.error),
                 info_card(i18n::t(lang, Key::LocalInfo), local),
                 info_card(
-                    i18n::t(lang, Key::AsServer),
-                    column![
-                        text(i18n::t(lang, Key::AsServerHint))
-                            .size(13)
-                            .color(style::MUTED),
-                        button(text(if self.status.running {
-                            i18n::t(lang, Key::Stop)
-                        } else {
-                            i18n::t(lang, Key::ShareInput)
-                        })
-                        .size(13))
-                            .padding([9, 16])
-                            .on_press(if self.status.running {
-                                Message::Stop
-                            } else {
-                                Message::StartServer
-                            })
-                            .style(if self.status.running { style::danger_btn } else { style::primary_btn }),
-                    ]
-                    .spacing(12),
-                ),
-                info_card(
                     i18n::t(lang, Key::ConnectServer),
                     column![
                         text_input(i18n::t(lang, Key::ServerAddrHint), &self.server_addr)
                             .on_input(Message::AddrChanged)
-                            .size(14)
-                            .padding(10)
-                            .style(style::field),
-                        text_input(i18n::t(lang, Key::ServerPairHint), &self.pair_input)
-                            .on_input(Message::PairChanged)
                             .size(14)
                             .padding(10)
                             .style(style::field),
@@ -624,61 +604,6 @@ impl DeskCross {
                 info_card(i18n::t(lang, Key::Discover), found),
             ]
             .spacing(14),
-        )
-    }
-
-    fn input_page(&self) -> Element<'_, Message> {
-        let lang = self.lang();
-        page_shell(
-            i18n::t(lang, Key::NavInput),
-            i18n::t(lang, Key::InputHint),
-            column![
-                info_card(
-                    i18n::t(lang, Key::SwitchMode),
-                    column![
-                        labeled(i18n::t(lang, Key::CurrentControl), i18n::status(lang, &self.status.active)),
-                        text(i18n::t(lang, Key::SwitchHelp))
-                            .size(13)
-                            .color(style::MUTED),
-                        text(i18n::t(lang, Key::LayoutHelp))
-                            .size(13)
-                            .color(style::MUTED),
-                    ]
-                    .spacing(10),
-                ),
-                info_card(
-                    i18n::t(lang, Key::Emergency),
-                    column![
-                        labeled(i18n::t(lang, Key::Hotkey), "Ctrl + Alt + Shift + Esc".into()),
-                        text(i18n::t(lang, Key::EmergencyHelp))
-                            .size(13)
-                            .color(style::MUTED),
-                    ]
-                    .spacing(10),
-                ),
-            ]
-            .spacing(14),
-        )
-    }
-
-    fn clipboard_page(&self) -> Element<'_, Message> {
-        let lang = self.lang();
-        page_shell(
-            i18n::t(lang, Key::NavClipboard),
-            i18n::t(lang, Key::ClipboardHint),
-            info_card(
-                i18n::t(lang, Key::ShareClipboard),
-                column![
-                    toggler(self.config.clipboard)
-                        .label(i18n::t(lang, Key::ClipboardToggle))
-                        .text_size(14)
-                        .on_toggle(Message::ClipboardToggled),
-                    text(i18n::t(lang, Key::ClipboardLimit))
-                        .size(13)
-                        .color(style::MUTED),
-                ]
-                .spacing(12),
-            ),
         )
     }
 
@@ -719,6 +644,29 @@ impl DeskCross {
                             .style(style::primary_btn),
                     ]
                     .spacing(8),
+                ),
+                info_card(
+                    i18n::t(lang, Key::ShareClipboard),
+                    column![
+                        toggler(self.config.clipboard)
+                            .label(i18n::t(lang, Key::ClipboardToggle))
+                            .text_size(14)
+                            .on_toggle(Message::ClipboardToggled),
+                        text(i18n::t(lang, Key::ClipboardLimit))
+                            .size(13)
+                            .color(style::MUTED),
+                    ]
+                    .spacing(12),
+                ),
+                info_card(
+                    i18n::t(lang, Key::Emergency),
+                    column![
+                        labeled(i18n::t(lang, Key::Hotkey), "Ctrl + Alt + Shift + Esc".into()),
+                        text(i18n::t(lang, Key::EmergencyHelp))
+                            .size(13)
+                            .color(style::MUTED),
+                    ]
+                    .spacing(10),
                 ),
                 info_card(
                     i18n::t(lang, Key::Permissions),
@@ -886,7 +834,11 @@ fn error_text(lang: Lang, error: &str) -> Element<'_, Message> {
 }
 
 fn computer_menu_keys(local: bool) -> Vec<Key> {
-    let mut keys = vec![Key::MakePrimary, Key::ComputerPreferences];
+    let mut keys = vec![Key::MakePrimary];
+    if !local {
+        keys.push(Key::RetryConnection);
+    }
+    keys.push(Key::ComputerPreferences);
     if !local {
         keys.push(Key::RemoveComputer);
     }
@@ -908,6 +860,8 @@ mod tests {
         assert!(matches!(local.first(), Some(Key::MakePrimary)));
         assert!(matches!(remote.first(), Some(Key::MakePrimary)));
         assert!(local.iter().any(|key| matches!(key, Key::ComputerPreferences)));
+        assert!(!local.iter().any(|key| matches!(key, Key::RetryConnection)));
+        assert!(remote.iter().any(|key| matches!(key, Key::RetryConnection)));
         assert!(!local.iter().any(|key| matches!(key, Key::RemoveComputer)));
         assert!(remote.iter().any(|key| matches!(key, Key::RemoveComputer)));
     }

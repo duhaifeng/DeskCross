@@ -19,7 +19,6 @@ if-addrs = "0.13"
 iced = { version = "0.14", features = ["tokio", "canvas"] }
 mdns-sd = "0.13"
 parking_lot = "0.12"
-rand = "0.8"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

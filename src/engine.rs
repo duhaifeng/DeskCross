@@ -23,7 +23,6 @@ pub struct EngineStatus {
     pub role: Option<Role>,
     pub primary_id: String,
     pub local_name: String,
-    pub pair_code: String,
     pub peers: Vec<String>,
     pub active: String,
     pub message: String,
@@ -37,7 +36,6 @@ impl Default for EngineStatus {
             role: None,
             primary_id: String::new(),
             local_name: String::new(),
-            pair_code: String::new(),
             peers: Vec::new(),
             active: "status.local".into(),
             message: "status.idle".into(),
@@ -153,7 +151,6 @@ fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Res
             Role::Client => String::new(),
         },
         local_name: config.name.clone(),
-        pair_code: config.pair_code.clone(),
         peers: Vec::new(),
         active: config.name.clone(),
         message: match role {
@@ -227,7 +224,7 @@ fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Res
                             update_status(&shared, |s| {
                                 s.running = false;
                                 s.role = None;
-                                s.message = format!("status.stopped_err:{err}");
+                                s.message = format!("status.stopped_err:{err:#}");
                             });
                             return;
                         }
@@ -544,7 +541,7 @@ async fn handle_server_conn(
     // 调用 src/net.rs 的 Stream::new
     let mut stream = Stream::new(TlsStream::from(tls));
     let hello = stream.recv().await?;
-    let Message::Hello { version, peer, pair_code } = hello else {
+    let Message::Hello { version, peer } = hello else {
         anyhow::bail!("expected hello");
     };
     if version != PROTOCOL_VERSION {
@@ -556,20 +553,6 @@ async fn handle_server_conn(
             })
             .await?;
         anyhow::bail!("protocol mismatch");
-    }
-    let trusted = {
-        let cfg = shared.config.lock();
-        cfg.is_trusted(&peer.id, &peer.fingerprint) || cfg.pair_code == pair_code
-    };
-    if !trusted {
-        stream
-            .send(&Message::HelloAck {
-                peer: local_peer(&shared),
-                accepted: false,
-                reason: "pairing code rejected".into(),
-            })
-            .await?;
-        anyhow::bail!("pair rejected");
     }
     {
         let mut cfg = shared.config.lock();
@@ -735,12 +718,10 @@ async fn run_client(
     let tls = connector.connect(server_name, tcp).await?;
     // 调用 src/net.rs 的 Stream::new
     let mut stream = Stream::new(TlsStream::from(tls));
-    let pair_code = shared.config.lock().pair_code.clone();
     stream
         .send(&Message::Hello {
             version: PROTOCOL_VERSION,
             peer: local_peer(&shared),
-            pair_code,
         })
         .await?;
     match stream.recv().await? {

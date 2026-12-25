@@ -23,8 +23,6 @@ struct Args {
     server: bool,
     #[arg(long)]
     connect: Option<String>,
-    #[arg(long)]
-    pair: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -47,10 +45,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_headless(args: Args) -> anyhow::Result<()> {
-    let mut config = config::Config::load_or_create()?;
-    if let Some(pair) = args.pair {
-        config.pair_code = pair;
-    }
+    let config = config::Config::load_or_create()?;
     let lang = config.language.resolve();
     let handle = if args.server {
         engine::start_server(config)?
@@ -58,11 +53,6 @@ fn run_headless(args: Args) -> anyhow::Result<()> {
         engine::start_client(config, args.connect.unwrap())?
     };
     println!("{}", crate::i18n::status(lang, &handle.status.borrow().message));
-    println!(
-        "{} {}",
-        crate::i18n::t(lang, crate::i18n::Key::PairCodePrint),
-        handle.status.borrow().pair_code
-    );
     let mut last = handle.status.borrow().message.clone();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(300));

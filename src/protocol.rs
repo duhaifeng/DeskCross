@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// 3：支持切换 primary，并同步屏幕布局。
-pub const PROTOCOL_VERSION: u16 = 3;
+/// 4：连接只校验协议版本，不再使用配对码。
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const DEFAULT_PORT: u16 = 3333;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -50,7 +50,6 @@ pub enum Message {
     Hello {
         version: u16,
         peer: PeerInfo,
-        pair_code: String,
     },
     HelloAck {
         peer: PeerInfo,

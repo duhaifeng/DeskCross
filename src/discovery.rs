@@ -367,6 +367,13 @@ mod tests {
     }
 
     #[test]
+    fn connect_targets_accept_bare_ip() {
+        let targets = connect_targets("192.168.10.1");
+        assert_eq!(targets, vec!["192.168.10.1:3333".to_string()]);
+        assert_eq!(normalize_server_addr("192.168.10.1"), "192.168.10.1:3333");
+    }
+
+    #[test]
     fn local_targets_include_loopback_and_own_lan_ips() {
         assert!(is_local_target("127.0.0.1:3333"));
         assert!(is_local_target("127.0.0.1"));

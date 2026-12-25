@@ -67,17 +67,6 @@ pub fn ghost_btn(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn danger_btn(_theme: &Theme, status: button::Status) -> button::Style {
-    let alpha = match status {
-        button::Status::Hovered | button::Status::Pressed => 0.34,
-        _ => 0.20,
-    };
-    filled(
-        Color { a: alpha, ..DANGER },
-        Color { a: 0.6, ..DANGER },
-    )
-}
-
 pub fn field(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let border = match status {
         text_input::Status::Focused { .. } => ACCENT,
@@ -199,23 +188,6 @@ impl Program<Message> for Icon {
                 p.circle(Point::new(13.0, 5.0), 2.8);
                 p.move_to(Point::new(7.2, 10.8));
                 p.line_to(Point::new(10.8, 7.2));
-            }
-            Some(Page::Input) => {
-                p.rounded_rectangle(Point::new(1.5, 4.0), Size::new(15.0, 10.5), 2.0.into());
-                for x in [4.5, 7.5, 10.5, 13.5] {
-                    p.move_to(Point::new(x, 7.5));
-                    p.line_to(Point::new(x, 7.6));
-                }
-                p.move_to(Point::new(5.5, 11.2));
-                p.line_to(Point::new(12.5, 11.2));
-            }
-            Some(Page::Clipboard) => {
-                p.rounded_rectangle(Point::new(3.5, 3.0), Size::new(11.0, 13.5), 2.0.into());
-                p.rounded_rectangle(Point::new(6.5, 1.5), Size::new(5.0, 3.0), 1.0.into());
-                p.move_to(Point::new(6.5, 9.0));
-                p.line_to(Point::new(11.5, 9.0));
-                p.move_to(Point::new(6.5, 12.0));
-                p.line_to(Point::new(11.5, 12.0));
             }
             Some(Page::General) => {
                 for (y, knob) in [(4.0, 11.5), (9.0, 6.0), (14.0, 10.0)] {

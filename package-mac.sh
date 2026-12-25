@@ -111,6 +111,12 @@ cat > "$app/Contents/Info.plist" <<EOF
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>DeskCross 需要访问本地网络，才能发现并连接其他电脑。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_deskcross._tcp</string>
+  </array>
   <key>NSAccessibilityUsageDescription</key>
   <string>DeskCross 需要辅助功能权限，才能捕获和注入键盘鼠标。</string>
 </dict>
