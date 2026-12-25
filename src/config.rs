@@ -11,6 +11,10 @@ pub struct TrustedPeer {
     pub id: String,
     pub name: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +30,8 @@ pub struct Config {
     pub trusted: Vec<TrustedPeer>,
     #[serde(default)]
     pub language: crate::i18n::LanguagePref,
+    #[serde(default)]
+    pub primary_id: String,
 }
 
 fn default_true() -> bool {
@@ -44,6 +50,9 @@ impl Config {
             }
             let migrated = !cfg.layout.free;
             cfg.layout.migrate_grid();
+            if cfg.primary_id.is_empty() {
+                cfg.primary_id = cfg.id.clone();
+            }
             cfg.ensure_local_screen();
             if migrated {
                 cfg.save()?;
@@ -63,7 +72,9 @@ impl Config {
             layout: Layout::default(),
             trusted: Vec::new(),
             language: crate::i18n::LanguagePref::System,
+            primary_id: String::new(),
         };
+        cfg.primary_id = cfg.id.clone();
         cfg.ensure_local_screen();
         cfg.save()?;
         Ok(cfg)
@@ -85,12 +96,27 @@ impl Config {
     }
 
     pub fn trust(&mut self, id: String, name: String, fingerprint: String) {
+        let (addr, port) = self
+            .trusted
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| (p.addr.clone(), p.port))
+            .unwrap_or_default();
         self.trusted.retain(|p| p.id != id);
         self.trusted.push(TrustedPeer {
             id,
             name,
             fingerprint,
+            addr,
+            port,
         });
+    }
+
+    pub fn remember_peer_addr(&mut self, id: &str, addr: String, port: u16) {
+        if let Some(peer) = self.trusted.iter_mut().find(|p| p.id == id) {
+            peer.addr = addr;
+            peer.port = port;
+        }
     }
 
     pub fn is_trusted(&self, id: &str, fingerprint: &str) -> bool {

@@ -182,6 +182,11 @@ impl Layout {
         self.rebuild_links();
     }
 
+    pub fn remove_screen(&mut self, id: &str) {
+        self.screens.retain(|screen| screen.id != id);
+        self.rebuild_links();
+    }
+
     pub fn rebuild_links(&mut self) {
         self.links.clear();
         let screens = self.screens.clone();
@@ -444,6 +449,17 @@ mod tests {
         assert_eq!((target.as_str(), x), ("host", 1918));
         // 按住鼠标键拖动时不切屏
         assert_eq!(layout.travel("big", (1, 800), (-5, 0), true), ("big".into(), 0, 800));
+    }
+
+    #[test]
+    fn remove_screen_drops_links() {
+        let mut layout = Layout::default();
+        layout.upsert_screen(screen("left", 0, 0));
+        layout.upsert_screen(screen("right", TILE_W + TOUCH_GAP, 0));
+        layout.remove_screen("right");
+        assert_eq!(layout.screens.len(), 1);
+        assert_eq!(layout.screens[0].id, "left");
+        assert!(layout.links.is_empty());
     }
 
     #[test]

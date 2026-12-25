@@ -1,5 +1,5 @@
 use crate::app::Message;
-use crate::i18n::{self, Lang};
+use crate::i18n::{self, Key, Lang};
 use crate::layout::Screen;
 use crate::style;
 use iced::widget::canvas::{self, gradient, Action, Frame, Path, Program, Stroke, Text};
@@ -19,10 +19,11 @@ pub struct Tile {
     pub y: i32,
     pub local: bool,
     pub online: bool,
+    pub primary: bool,
 }
 
 impl Tile {
-    pub fn from_screen(screen: &Screen, local_id: &str, online: bool) -> Self {
+    pub fn from_screen(screen: &Screen, local_id: &str, online: bool, primary: bool) -> Self {
         Self {
             id: screen.id.clone(),
             name: screen.name.clone(),
@@ -31,6 +32,7 @@ impl Tile {
             y: screen.y,
             local: screen.id == local_id,
             online,
+            primary,
         }
     }
 }
@@ -38,6 +40,7 @@ impl Tile {
 pub struct LayoutCanvas {
     pub tiles: Vec<Tile>,
     pub lang: Lang,
+    pub menu_open: bool,
 }
 
 impl LayoutCanvas {
@@ -95,8 +98,21 @@ impl Program<Message> for LayoutCanvas {
         let view = self.view_offset(bounds.size(), state.pan);
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if self.menu_open {
+                    return Some(Action::publish(Message::CloseScreenMenu).and_capture());
+                }
                 if let Some(tile) = hit_tile(&self.tiles, pos, view, None) {
                     let origin = tile_origin(tile, view);
+                    if hit_menu_button(pos, origin) {
+                        return Some(
+                            Action::publish(Message::OpenScreenMenu {
+                                id: tile.id.clone(),
+                                x: pos.x,
+                                y: pos.y,
+                            })
+                            .and_capture(),
+                        );
+                    }
                     state.dragging = Some(tile.id.clone());
                     state.grab = Point::new(pos.x - origin.x, pos.y - origin.y);
                     Some(Action::publish(Message::SelectScreen(tile.id.clone())).and_capture())
@@ -174,15 +190,17 @@ impl Program<Message> for LayoutCanvas {
         if state.dragging.is_some() || state.panning {
             return mouse::Interaction::Grabbing;
         }
-        if cursor
-            .position_in(bounds)
-            .and_then(|p| hit_tile(&self.tiles, p, self.view_offset(bounds.size(), state.pan), None))
-            .is_some()
-        {
-            mouse::Interaction::Grab
-        } else {
-            mouse::Interaction::default()
+        let Some(pos) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let view = self.view_offset(bounds.size(), state.pan);
+        if let Some(tile) = hit_tile(&self.tiles, pos, view, None) {
+            if hit_menu_button(pos, tile_origin(tile, view)) {
+                return mouse::Interaction::Pointer;
+            }
+            return mouse::Interaction::Grab;
         }
+        mouse::Interaction::default()
     }
 }
 
@@ -201,6 +219,17 @@ fn hit_tile<'a>(tiles: &'a [Tile], pos: Point, pan: Vector, skip: Option<&str>) 
             && pos.y >= origin.y
             && pos.y <= origin.y + TILE_H
     })
+}
+
+fn menu_button_center(origin: Point) -> Point {
+    Point::new(origin.x + TILE_W - 16.0, origin.y + 16.0)
+}
+
+fn hit_menu_button(pos: Point, origin: Point) -> bool {
+    pos.x >= origin.x + TILE_W - 32.0
+        && pos.x <= origin.x + TILE_W
+        && pos.y >= origin.y
+        && pos.y <= origin.y + 32.0
 }
 
 fn draw_grid(frame: &mut Frame, size: Size, pan: Vector) {
@@ -227,7 +256,7 @@ fn draw_tile(frame: &mut Frame, tile: &Tile, origin: Point, hovered: bool, dragg
         );
     }
 
-    let (top, bottom, border) = if tile.local {
+    let (top, bottom, border) = if tile.primary {
         (Color::from_rgb8(52, 49, 108), Color::from_rgb8(33, 33, 70), style::ACCENT)
     } else if hovered || dragging {
         (style::SURFACE_HOVER, style::SURFACE, style::BORDER_STRONG)
@@ -256,7 +285,7 @@ fn draw_tile(frame: &mut Frame, tile: &Tile, origin: Point, hovered: bool, dragg
     frame.stroke(
         &rect,
         Stroke::default()
-            .with_width(if tile.local || hovered { 2.0 } else { 1.2 })
+            .with_width(if tile.primary || hovered { 2.0 } else { 1.2 })
             .with_color(border),
     );
 
@@ -290,17 +319,29 @@ fn draw_tile(frame: &mut Frame, tile: &Tile, origin: Point, hovered: bool, dragg
         style::BORDER_STRONG
     };
     frame.fill(
-        &Path::circle(Point::new(origin.x + TILE_W - 16.0, origin.y + 18.0), 4.5),
+        &Path::circle(Point::new(origin.x + TILE_W - 16.0, origin.y + SCREEN_H - 16.0), 4.5),
         status_color,
     );
     if tile.local {
         frame.fill_text(Text {
-            content: i18n::t(lang, i18n::Key::ThisComputer).into(),
+            content: i18n::t(lang, Key::ThisComputer).into(),
             position: Point::new(origin.x + 12.0, origin.y + 11.0),
             color: style::ACCENT_TEXT,
             size: 11.0.into(),
             ..Text::default()
         });
+    } else if tile.primary {
+        frame.fill_text(Text {
+            content: i18n::t(lang, Key::Primary).into(),
+            position: Point::new(origin.x + 12.0, origin.y + 11.0),
+            color: style::ACCENT_TEXT,
+            size: 11.0.into(),
+            ..Text::default()
+        });
+    }
+    let menu = menu_button_center(origin);
+    for dx in [-5.0, 0.0, 5.0] {
+        frame.fill(&Path::circle(Point::new(menu.x + dx, menu.y), 1.6), style::MUTED);
     }
 }
 
@@ -317,6 +358,7 @@ mod tests {
             y,
             local: true,
             online: true,
+            primary: true,
         }
     }
 
@@ -326,5 +368,13 @@ mod tests {
         let moved = tile_origin(&tile(240, 180), Vector::ZERO);
         assert!(moved.x > origin.x);
         assert!(moved.y > origin.y);
+    }
+
+    #[test]
+    fn menu_button_sits_on_the_screen_corner() {
+        let origin = tile_origin(&tile(0, 0), Vector::ZERO);
+        let button = menu_button_center(origin);
+        assert!(hit_menu_button(button, origin));
+        assert!(!hit_menu_button(Point::new(origin.x + 8.0, origin.y + 8.0), origin));
     }
 }

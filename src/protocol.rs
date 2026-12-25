@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// 2：按键码统一为 Linux evdev，鼠标移动传对方屏幕内的坐标。
-pub const PROTOCOL_VERSION: u16 = 2;
+/// 3：支持切换 primary，并同步屏幕布局。
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const DEFAULT_PORT: u16 = 24801;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -41,6 +41,8 @@ pub struct PeerInfo {
     pub width: u32,
     pub height: u32,
     pub fingerprint: String,
+    #[serde(default)]
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +94,16 @@ pub enum Message {
         text: String,
     },
     Release,
+    SetPrimary {
+        id: String,
+    },
+    BecomePrimary,
+    FollowPrimary {
+        addr: String,
+    },
+    LayoutSync {
+        layout: crate::layout::Layout,
+    },
 }
 
 pub fn encode_frame(msg: &Message) -> anyhow::Result<Vec<u8>> {
@@ -107,4 +119,22 @@ pub fn encode_frame(msg: &Message) -> anyhow::Result<Vec<u8>> {
 
 pub fn decode_payload(payload: &[u8]) -> anyhow::Result<Message> {
     Ok(bincode::deserialize(payload)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_switch_messages_roundtrip() {
+        let set = Message::SetPrimary { id: "mac".into() };
+        let decoded = decode_payload(&bincode::serialize(&set).unwrap()).unwrap();
+        assert!(matches!(decoded, Message::SetPrimary { id } if id == "mac"));
+
+        let follow = Message::FollowPrimary {
+            addr: "192.168.1.8:24801".into(),
+        };
+        let decoded = decode_payload(&bincode::serialize(&follow).unwrap()).unwrap();
+        assert!(matches!(decoded, Message::FollowPrimary { addr } if addr == "192.168.1.8:24801"));
+    }
 }

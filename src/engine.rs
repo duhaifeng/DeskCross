@@ -20,6 +20,8 @@ use tokio_rustls::TlsConnector;
 #[derive(Debug, Clone)]
 pub struct EngineStatus {
     pub running: bool,
+    pub role: Option<Role>,
+    pub primary_id: String,
     pub local_name: String,
     pub pair_code: String,
     pub peers: Vec<String>,
@@ -32,6 +34,8 @@ impl Default for EngineStatus {
     fn default() -> Self {
         Self {
             running: false,
+            role: None,
+            primary_id: String::new(),
             local_name: String::new(),
             pair_code: String::new(),
             peers: Vec::new(),
@@ -42,8 +46,20 @@ impl Default for EngineStatus {
     }
 }
 
+pub enum EngineCmd {
+    SetPrimary(String),
+    RemoveComputer(String),
+}
+
+enum RunEnd {
+    Stopped,
+    BecomeServer,
+    Follow(String),
+}
+
 pub struct EngineHandle {
     stop: watch::Sender<bool>,
+    cmd: mpsc::UnboundedSender<EngineCmd>,
     pub status: watch::Receiver<EngineStatus>,
     pub config: Arc<Mutex<Config>>,
 }
@@ -52,12 +68,26 @@ impl EngineHandle {
     pub fn stop(&self) {
         let _ = self.stop.send(true);
     }
+
+    pub fn set_primary(&self, id: String) {
+        let _ = self.cmd.send(EngineCmd::SetPrimary(id));
+    }
+
+    pub fn remove_computer(&self, id: String) {
+        let _ = self.cmd.send(EngineCmd::RemoveComputer(id));
+    }
 }
 
 /// 超过这个时间收不到对方任何数据就断开
 const PEER_TIMEOUT: Duration = Duration::from_secs(8);
 
-type Peers = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>>;
+struct PeerLink {
+    tx: mpsc::UnboundedSender<Message>,
+    addr: SocketAddr,
+    port: u16,
+}
+
+type Peers = Arc<Mutex<HashMap<String, PeerLink>>>;
 
 /// 正在被控制的电脑，以及光标在它屏幕上的位置。
 struct Remote {
@@ -107,8 +137,14 @@ pub fn start_client(config: Config, addr: String) -> anyhow::Result<EngineHandle
 
 fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Result<EngineHandle> {
     let identity = Identity::load_or_create()?;
+    let local_id = config.id.clone();
     let (status_tx, status_rx) = watch::channel(EngineStatus {
         running: true,
+        role: Some(role),
+        primary_id: match role {
+            Role::Server => local_id.clone(),
+            Role::Client => String::new(),
+        },
         local_name: config.name.clone(),
         pair_code: config.pair_code.clone(),
         peers: Vec::new(),
@@ -123,6 +159,7 @@ fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Res
         }],
     });
     let (stop_tx, stop_rx) = watch::channel(false);
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let config = Arc::new(Mutex::new(config));
     let shared = Arc::new(Shared {
         config: config.clone(),
@@ -137,28 +174,65 @@ fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Res
                 .build()
                 .expect("runtime");
             rt.block_on(async move {
-                let result = match role {
-                    Role::Server => run_server(shared.clone(), stop_rx).await,
-                    Role::Client => {
-                        run_client(shared.clone(), server_addr.unwrap_or_default(), stop_rx).await
+                let mut role = role;
+                let mut server_addr = server_addr;
+                loop {
+                    if *stop_rx.borrow() {
+                        break;
                     }
-                };
-                if let Err(err) = result {
                     update_status(&shared, |s| {
-                        s.running = false;
-                        s.message = format!("status.stopped_err:{err}");
+                        s.running = true;
+                        s.role = Some(role);
+                        if role == Role::Server {
+                            s.primary_id = shared.config.lock().id.clone();
+                        }
                     });
-                } else {
-                    update_status(&shared, |s| {
-                        s.running = false;
-                        s.message = "status.stopped".into();
-                    });
+                    // 调用本文件的 run_server / run_client，角色切换后在同一线程里接着跑
+                    let result = match role {
+                        Role::Server => run_server(shared.clone(), stop_rx.clone(), &mut cmd_rx).await,
+                        Role::Client => {
+                            run_client(
+                                shared.clone(),
+                                server_addr.clone().unwrap_or_default(),
+                                stop_rx.clone(),
+                                &mut cmd_rx,
+                            )
+                            .await
+                        }
+                    };
+                    let _ = platform::grab_local_input(false);
+                    match result {
+                        Ok(RunEnd::Stopped) => break,
+                        Ok(RunEnd::BecomeServer) => {
+                            role = Role::Server;
+                            server_addr = None;
+                            update_status(&shared, |s| s.message = "status.switching_primary".into());
+                        }
+                        Ok(RunEnd::Follow(addr)) => {
+                            role = Role::Client;
+                            server_addr = Some(addr);
+                            update_status(&shared, |s| s.message = "status.switching_primary".into());
+                        }
+                        Err(err) => {
+                            update_status(&shared, |s| {
+                                s.running = false;
+                                s.role = None;
+                                s.message = format!("status.stopped_err:{err}");
+                            });
+                            return;
+                        }
+                    }
                 }
-                let _ = platform::grab_local_input(false);
+                update_status(&shared, |s| {
+                    s.running = false;
+                    s.role = None;
+                    s.message = "status.stopped".into();
+                });
             });
         })?;
     Ok(EngineHandle {
         stop: stop_tx,
+        cmd: cmd_tx,
         status: status_rx,
         config,
     })
@@ -195,10 +269,15 @@ fn local_peer(shared: &Shared) -> PeerInfo {
         width: w,
         height: h,
         fingerprint: shared.identity.fingerprint.clone(),
+        port: cfg.port,
     }
 }
 
-async fn run_server(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> anyhow::Result<()> {
+async fn run_server(
+    shared: Arc<Shared>,
+    mut stop: watch::Receiver<bool>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
+) -> anyhow::Result<RunEnd> {
     let port = shared.config.lock().port;
     let instance = shared.config.lock().name.clone();
     let mut discovery = if shared.config.lock().discoverable {
@@ -217,12 +296,18 @@ async fn run_server(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> any
         tracing::warn!("{err:#}");
     }
     let peers: Peers = Arc::new(Mutex::new(HashMap::new()));
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<String>();
     let mut active: Option<Remote> = None;
     let mut held = HashSet::new();
     let mut buttons = HashSet::new();
     let mut last_clip = String::new();
     let local_id = shared.config.lock().id.clone();
     let mut tick = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
+    {
+        let mut cfg = shared.config.lock();
+        cfg.primary_id = local_id.clone();
+        let _ = cfg.save();
+    }
 
     loop {
         // 被控电脑掉线时立即收回键鼠
@@ -231,21 +316,45 @@ async fn run_server(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> any
         }
         tokio::select! {
             _ = stop.changed() => {
-                if *stop.borrow() { break; }
+                if *stop.borrow() { return Ok(RunEnd::Stopped); }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(EngineCmd::SetPrimary(id)) => {
+                        if let Some(addr) = begin_handoff(&shared, &peers, &local_id, &id) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            return Ok(RunEnd::Follow(addr));
+                        }
+                    }
+                    Some(EngineCmd::RemoveComputer(id)) => {
+                        remove_computer(&shared, &peers, &local_id, &id);
+                    }
+                    None => return Ok(RunEnd::Stopped),
+                }
+            }
+            req = req_rx.recv() => {
+                if let Some(id) = req {
+                    if let Some(addr) = begin_handoff(&shared, &peers, &local_id, &id) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        return Ok(RunEnd::Follow(addr));
+                    }
+                }
             }
             accept = listener.accept() => {
                 let (tcp, addr) = accept?;
                 let shared = shared.clone();
                 let peers = peers.clone();
                 let acceptor = acceptor.clone();
+                let req_tx = req_tx.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_server_conn(shared, peers, acceptor, tcp, addr).await {
+                    // 调用本文件的 handle_server_conn
+                    if let Err(err) = handle_server_conn(shared, peers, acceptor, tcp, addr, req_tx).await {
                         tracing::warn!("client disconnected: {err}");
                     }
                 });
             }
             ev = input_rx.recv() => {
-                let Some(ev) = ev else { break };
+                let Some(ev) = ev else { return Ok(RunEnd::Stopped) };
                 match ev {
                     InputEvent::Key { code, pressed } => {
                         if pressed { held.insert(code); } else { held.remove(&code); }
@@ -320,15 +429,17 @@ async fn run_server(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> any
                 } else if !want {
                     discovery = None;
                 }
-                for tx in peers.lock().values() {
-                    let _ = tx.send(Message::Heartbeat { ts_ms: now_ms() });
+                let layout = shared.config.lock().layout.clone();
+                for peer in peers.lock().values() {
+                    let _ = peer.tx.send(Message::Heartbeat { ts_ms: now_ms() });
+                    let _ = peer.tx.send(Message::LayoutSync { layout: layout.clone() });
                 }
                 if shared.config.lock().clipboard {
                     if let Ok(Some(text)) = clipboard::read_text() {
                         if text != last_clip {
                             last_clip = text.clone();
-                            for tx in peers.lock().values() {
-                                let _ = tx.send(Message::Clipboard { text: text.clone() });
+                            for peer in peers.lock().values() {
+                                let _ = peer.tx.send(Message::Clipboard { text: text.clone() });
                             }
                         }
                     }
@@ -336,7 +447,6 @@ async fn run_server(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> any
             }
         }
     }
-    Ok(())
 }
 
 fn screen_center() -> (i32, i32) {
@@ -346,7 +456,54 @@ fn screen_center() -> (i32, i32) {
 
 /// 对方在线才发送，返回是否发出。
 fn send_to(peers: &Peers, id: &str, msg: Message) -> bool {
-    peers.lock().get(id).is_some_and(|tx| tx.send(msg).is_ok())
+    peers.lock().get(id).is_some_and(|peer| peer.tx.send(msg).is_ok())
+}
+
+fn peer_addr(addr: SocketAddr, port: u16) -> String {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => format!("{ip}:{port}"),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+    }
+}
+
+/// 当前主机把 primary 交给 `target_id`，并通知其他电脑改连新主机。
+fn begin_handoff(shared: &Shared, peers: &Peers, local_id: &str, target_id: &str) -> Option<String> {
+    if target_id == local_id {
+        return None;
+    }
+    let follow = {
+        let guard = peers.lock();
+        let target = guard.get(target_id)?;
+        let port = if target.port == 0 {
+            crate::protocol::DEFAULT_PORT
+        } else {
+            target.port
+        };
+        let follow = peer_addr(target.addr, port);
+        let _ = target.tx.send(Message::BecomePrimary);
+        for (id, peer) in guard.iter() {
+            if id != target_id {
+                let _ = peer.tx.send(Message::FollowPrimary { addr: follow.clone() });
+            }
+        }
+        follow
+    };
+    update_status(shared, |s| {
+        s.primary_id = target_id.to_string();
+        s.message = "status.switching_primary".into();
+    });
+    Some(follow)
+}
+
+fn remove_computer(shared: &Shared, peers: &Peers, local_id: &str, id: &str) {
+    if id == local_id {
+        return;
+    }
+    peers.lock().remove(id);
+    let mut cfg = shared.config.lock();
+    cfg.layout.remove_screen(id);
+    cfg.trusted.retain(|peer| peer.id != id);
+    let _ = cfg.save();
 }
 
 /// 收回键鼠，并把本机光标放到 `point`，避免停在边缘上立刻又切出去。
@@ -366,7 +523,8 @@ async fn handle_server_conn(
     peers: Peers,
     acceptor: tokio_rustls::TlsAcceptor,
     tcp: TcpStream,
-    _addr: SocketAddr,
+    addr: SocketAddr,
+    req_tx: mpsc::UnboundedSender<String>,
 ) -> anyhow::Result<()> {
     tcp.set_nodelay(true)?;
     let tls = acceptor.accept(tcp).await?;
@@ -403,6 +561,12 @@ async fn handle_server_conn(
     {
         let mut cfg = shared.config.lock();
         cfg.trust(peer.id.clone(), peer.name.clone(), peer.fingerprint.clone());
+        let peer_port = if peer.port == 0 {
+            crate::protocol::DEFAULT_PORT
+        } else {
+            peer.port
+        };
+        cfg.remember_peer_addr(&peer.id, addr.ip().to_string(), peer_port);
         cfg.layout.upsert_screen(Screen {
             id: peer.id.clone(),
             name: peer.name.clone(),
@@ -438,8 +602,22 @@ async fn handle_server_conn(
             reason: String::new(),
         })
         .await?;
+    let layout = shared.config.lock().layout.clone();
+    stream.send(&Message::LayoutSync { layout }).await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    peers.lock().insert(peer.id.clone(), tx);
+    let peer_port = if peer.port == 0 {
+        crate::protocol::DEFAULT_PORT
+    } else {
+        peer.port
+    };
+    peers.lock().insert(
+        peer.id.clone(),
+        PeerLink {
+            tx,
+            addr,
+            port: peer_port,
+        },
+    );
     update_status(&shared, |s| {
         if !s.peers.contains(&peer.name) {
             s.peers.push(peer.name.clone());
@@ -474,6 +652,9 @@ async fn handle_server_conn(
                         });
                         let _ = cfg.save();
                     }
+                    Message::SetPrimary { id } => {
+                        let _ = req_tx.send(id);
+                    }
                     _ => {}
                 }
             }
@@ -494,15 +675,30 @@ async fn handle_server_conn(
     Ok(())
 }
 
+async fn connect_with_retry(addr: &str, stop: &mut watch::Receiver<bool>) -> anyhow::Result<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(addr).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(err) => {
+                if Instant::now() >= deadline || *stop.borrow() {
+                    return Err(err).with_context(|| format!("cannot connect to {addr}"));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
 async fn run_client(
     shared: Arc<Shared>,
     addr: String,
     mut stop: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+    cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
+) -> anyhow::Result<RunEnd> {
     let connector: TlsConnector = Identity::connector()?;
-    let tcp = TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("cannot connect to {addr}"))?;
+    // 调用本文件的 connect_with_retry：切换主机时对方可能还没开始监听
+    let tcp = connect_with_retry(&addr, &mut stop).await?;
     tcp.set_nodelay(true)?;
     let server_name = rustls::pki_types::ServerName::try_from("deskcross.local")?.to_owned();
     let tls = connector.connect(server_name, tcp).await?;
@@ -523,6 +719,14 @@ async fn run_client(
             }
             let mut cfg = shared.config.lock();
             cfg.trust(peer.id.clone(), peer.name.clone(), peer.fingerprint.clone());
+            let server_port = if peer.port == 0 {
+                crate::protocol::DEFAULT_PORT
+            } else {
+                peer.port
+            };
+            let host = addr.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or(addr.as_str());
+            cfg.remember_peer_addr(&peer.id, host.to_string(), server_port);
+            cfg.primary_id = peer.id.clone();
             let (lw, lh) = platform::screen_size();
             let local_id = cfg.id.clone();
             let local_name = cfg.name.clone();
@@ -552,6 +756,7 @@ async fn run_client(
             cfg.save()?;
             update_status(&shared, |s| {
                 s.peers = vec![peer.name];
+                s.primary_id = peer.id;
                 s.message = "status.connected".into();
             });
         }
@@ -566,7 +771,24 @@ async fn run_client(
     loop {
         tokio::select! {
             _ = stop.changed() => {
-                if *stop.borrow() { break; }
+                if *stop.borrow() { return Ok(RunEnd::Stopped); }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(EngineCmd::SetPrimary(id)) => {
+                        stream.send(&Message::SetPrimary { id }).await?;
+                    }
+                    Some(EngineCmd::RemoveComputer(id)) => {
+                        let local_id = shared.config.lock().id.clone();
+                        if id != local_id {
+                            let mut cfg = shared.config.lock();
+                            cfg.layout.remove_screen(&id);
+                            cfg.trusted.retain(|peer| peer.id != id);
+                            let _ = cfg.save();
+                        }
+                    }
+                    None => return Ok(RunEnd::Stopped),
+                }
             }
             incoming = stream.recv() => {
                 let incoming = incoming?;
@@ -600,6 +822,14 @@ async fn run_client(
                     Message::Heartbeat { .. } => {
                         stream.send(&Message::Heartbeat { ts_ms: now_ms() }).await?;
                     }
+                    Message::LayoutSync { layout } => {
+                        let mut cfg = shared.config.lock();
+                        cfg.layout = layout;
+                        cfg.ensure_local_screen();
+                        let _ = cfg.save();
+                    }
+                    Message::BecomePrimary => return Ok(RunEnd::BecomeServer),
+                    Message::FollowPrimary { addr } => return Ok(RunEnd::Follow(addr)),
                     _ => {}
                 }
             }
@@ -620,7 +850,6 @@ async fn run_client(
             }
         }
     }
-    Ok(())
 }
 
 fn input_to_msg(ev: InputEvent) -> Message {

@@ -6,8 +6,8 @@ use crate::layout_canvas::{LayoutCanvas, Tile};
 use crate::platform;
 use crate::style::{self, Icon};
 use iced::widget::{
-    button, canvas, column, container, pick_list, row, scrollable, text, text_input, toggler,
-    Space,
+    button, canvas, column, container, mouse_area, opaque, pick_list, pin, row, scrollable, stack,
+    text, text_input, toggler, Space,
 };
 use iced::{Alignment, Border, Color, Element, Length, Subscription, Task};
 
@@ -32,6 +32,7 @@ pub struct DeskCross {
     error: String,
     page: Page,
     selected: Option<String>,
+    screen_menu: Option<(String, f32, f32)>,
     browser: Option<Discovery>,
     discovered: Vec<Discovered>,
 }
@@ -52,6 +53,11 @@ pub enum Message {
     ConnectDiscovered(String, u16),
     SelectScreen(String),
     MoveScreen { id: String, x: i32, y: i32 },
+    OpenScreenMenu { id: String, x: f32, y: f32 },
+    CloseScreenMenu,
+    MakePrimary(String),
+    ComputerPreferences(String),
+    RemoveComputer(String),
     LanguageChanged(LanguagePref),
     Tick,
 }
@@ -68,6 +74,7 @@ impl DeskCross {
             layout: Default::default(),
             trusted: Vec::new(),
             language: LanguagePref::System,
+            primary_id: "local".into(),
         });
         config.ensure_local_screen();
         let pair_input = config.pair_code.clone();
@@ -85,18 +92,26 @@ impl DeskCross {
                 error: String::new(),
                 page: Page::Layout,
                 selected: None,
+                screen_menu: None,
                 browser: Discovery::browse().ok(),
                 discovered: Vec::new(),
             },
-            Task::none(),
+            Task::done(Message::StartServer),
         )
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Show(page) => self.page = page,
+            Message::Show(page) => {
+                self.page = page;
+                self.screen_menu = None;
+            }
             Message::StartServer => {
                 self.error.clear();
+                if let Some(engine) = self.engine.take() {
+                    engine.stop();
+                }
+                self.config.primary_id = self.config.id.clone();
                 self.persist();
                 match start_server(self.config.clone()) {
                     Ok(handle) => {
@@ -108,6 +123,9 @@ impl DeskCross {
             }
             Message::StartClient => {
                 self.error.clear();
+                if let Some(engine) = self.engine.take() {
+                    engine.stop();
+                }
                 let mut cfg = self.config.clone();
                 cfg.pair_code = self.pair_input.trim().to_string();
                 match start_client(cfg, self.server_addr.trim().to_string()) {
@@ -154,10 +172,77 @@ impl DeskCross {
                 self.server_addr = format!("{addr}:{port}");
                 self.page = Page::Connections;
             }
-            Message::SelectScreen(id) => self.selected = Some(id),
+            Message::SelectScreen(id) => {
+                self.selected = Some(id);
+                self.screen_menu = None;
+            }
+            Message::OpenScreenMenu { id, x, y } => {
+                self.selected = Some(id.clone());
+                self.screen_menu = Some((id, x, y));
+            }
+            Message::CloseScreenMenu => self.screen_menu = None,
             Message::MoveScreen { id, x, y } => {
                 self.config.layout.move_screen(&id, x, y);
                 self.selected = Some(id);
+                self.persist();
+            }
+            Message::MakePrimary(id) => {
+                self.selected = Some(id.clone());
+                self.screen_menu = None;
+                self.error.clear();
+                if let Some(engine) = &self.engine {
+                    if id == self.config.id && self.status.role == Some(crate::protocol::Role::Server) {
+                        return Task::none();
+                    }
+                    if self.status.role == Some(crate::protocol::Role::Server) && id != self.config.id {
+                        let online = self.config.layout.screens.iter().any(|screen| {
+                            screen.id == id && self.status.peers.iter().any(|name| name == &screen.name)
+                        });
+                        if !online {
+                            self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                            return Task::none();
+                        }
+                    }
+                    engine.set_primary(id);
+                } else if id == self.config.id {
+                    return self.update(Message::StartServer);
+                } else if let Some(peer) = self.config.trusted.iter().find(|p| p.id == id) {
+                    if peer.addr.is_empty() {
+                        self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                    } else {
+                        let port = if peer.port == 0 {
+                            crate::protocol::DEFAULT_PORT
+                        } else {
+                            peer.port
+                        };
+                        self.server_addr = format!("{}:{port}", peer.addr);
+                        self.pair_input = self.config.pair_code.clone();
+                        return self.update(Message::StartClient);
+                    }
+                } else {
+                    self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                }
+            }
+            Message::ComputerPreferences(id) => {
+                self.selected = Some(id.clone());
+                self.screen_menu = None;
+                if id == self.config.id {
+                    self.page = Page::General;
+                }
+            }
+            Message::RemoveComputer(id) => {
+                self.screen_menu = None;
+                if id == self.config.id {
+                    return Task::none();
+                }
+                if let Some(engine) = &self.engine {
+                    engine.remove_computer(id.clone());
+                }
+                self.config.layout.remove_screen(&id);
+                self.config.trusted.retain(|peer| peer.id != id);
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.selected = None;
+                }
                 self.persist();
             }
             Message::LanguageChanged(pref) => {
@@ -170,6 +255,9 @@ impl DeskCross {
                     let live = engine.config.lock().clone();
                     self.config.layout = live.layout;
                     self.config.trusted = live.trusted;
+                    if !self.status.primary_id.is_empty() {
+                        self.config.primary_id = self.status.primary_id.clone();
+                    }
                     if !self.status.running {
                         self.engine = None;
                     }
@@ -241,16 +329,6 @@ impl DeskCross {
         ]
         .spacing(4);
 
-        let run_label = if self.status.running {
-            i18n::t(lang, Key::StopSharing)
-        } else {
-            i18n::t(lang, Key::StartServer)
-        };
-        let run_msg = if self.status.running {
-            Message::Stop
-        } else {
-            Message::StartServer
-        };
         let dot_color = if self.status.running {
             style::SUCCESS
         } else if self.status.message.starts_with("status.stopped_err:") {
@@ -259,28 +337,31 @@ impl DeskCross {
             style::MUTED
         };
 
-        let footer = container(
-            column![
-                row![
-                    container(Space::new())
-                        .width(Length::Fixed(8.0))
-                        .height(Length::Fixed(8.0))
-                        .style(move |_| panel(dot_color, Color::TRANSPARENT, 4.0)),
-                    text(&self.config.name).size(13).font(style::BOLD),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text(i18n::status(lang, &self.status.message))
-                    .size(12)
-                    .color(style::MUTED),
-                button(text(run_label).size(13).width(Length::Fill).center())
+        let mut footer_body = column![
+            row![
+                container(Space::new())
+                    .width(Length::Fixed(8.0))
+                    .height(Length::Fixed(8.0))
+                    .style(move |_| panel(dot_color, Color::TRANSPARENT, 4.0)),
+                text(&self.config.name).size(13).font(style::BOLD),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(i18n::status(lang, &self.status.message))
+                .size(12)
+                .color(style::MUTED),
+        ]
+        .spacing(9);
+        if self.status.running {
+            footer_body = footer_body.push(
+                button(text(i18n::t(lang, Key::StopSharing)).size(13).width(Length::Fill).center())
                     .width(Length::Fill)
                     .padding([9, 10])
-                    .on_press(run_msg)
-                    .style(if self.status.running { style::danger_btn } else { style::primary_btn }),
-            ]
-            .spacing(9),
-        )
+                    .on_press(Message::Stop)
+                    .style(style::danger_btn),
+            );
+        }
+        let footer = container(footer_body)
         .padding(12)
         .width(Length::Fill)
         .style(|_| panel(style::SURFACE, style::BORDER, 12.0));
@@ -298,6 +379,15 @@ impl DeskCross {
 
     fn layout_page(&self) -> Element<'_, Message> {
         let lang = self.lang();
+        let primary_id = if self.status.primary_id.is_empty() {
+            if self.config.primary_id.is_empty() {
+                self.config.id.as_str()
+            } else {
+                self.config.primary_id.as_str()
+            }
+        } else {
+            self.status.primary_id.as_str()
+        };
         let tiles: Vec<Tile> = self
             .config
             .layout
@@ -306,7 +396,7 @@ impl DeskCross {
             .map(|screen| {
                 let online = screen.id == self.config.id
                     || self.status.peers.iter().any(|name| name == &screen.name);
-                Tile::from_screen(screen, &self.config.id, online)
+                Tile::from_screen(screen, &self.config.id, online, screen.id == primary_id)
             })
             .collect();
         let selected = self
@@ -352,11 +442,47 @@ impl DeskCross {
         .align_y(Alignment::Center)
         .spacing(16);
 
-        let board = container(
-            canvas(LayoutCanvas { tiles, lang })
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
+        let canvas_view = canvas(LayoutCanvas {
+            tiles: tiles.clone(),
+            lang,
+            menu_open: self.screen_menu.is_some(),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let board_body: Element<'_, Message> = if let Some((id, x, y)) = &self.screen_menu {
+            let tile = tiles.iter().find(|tile| tile.id == *id);
+            let mut menu = column![].spacing(2).padding(6);
+            if tile.is_some_and(|tile| !tile.primary) {
+                menu = menu.push(menu_item(
+                    i18n::t(lang, Key::MakePrimary),
+                    Message::MakePrimary(id.clone()),
+                ));
+            }
+            menu = menu.push(menu_item(
+                i18n::t(lang, Key::ComputerPreferences),
+                Message::ComputerPreferences(id.clone()),
+            ));
+            if tile.is_some_and(|tile| !tile.local) {
+                menu = menu.push(menu_item(
+                    i18n::t(lang, Key::RemoveComputer),
+                    Message::RemoveComputer(id.clone()),
+                ));
+            }
+            stack![
+                canvas_view,
+                mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::CloseScreenMenu),
+                opaque(
+                    pin(container(menu).style(|_| panel(Color::from_rgb8(32, 33, 40), style::BORDER, 10.0)))
+                        .x(*x)
+                        .y(*y),
+                ),
+            ]
+            .into()
+        } else {
+            canvas_view.into()
+        };
+        let board = container(board_body)
         .padding(1)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -693,6 +819,15 @@ fn labeled<'a>(label: &'a str, value: String) -> Element<'a, Message> {
     .spacing(8)
     .align_y(Alignment::Center)
     .into()
+}
+
+fn menu_item(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(text(label).size(13).width(Length::Fill))
+        .width(Length::Fixed(196.0))
+        .padding([8, 12])
+        .on_press(message)
+        .style(style::ghost_btn)
+        .into()
 }
 
 fn nav_item(label: &'static str, page: Page, current: Page) -> Element<'static, Message> {
