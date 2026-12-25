@@ -1,2 +1,59 @@
 # DeskCross
-一个键鼠共享的工具软件
+
+DeskCross 用一套键盘和鼠标控制旁边的电脑。把鼠标移出屏幕边缘，光标和键盘就会跳到另一台机器上。支持 Ubuntu、macOS 和 Windows。
+
+界面和核心都是 Rust 原生程序，方便直接打包成单个可执行文件。
+
+## 安装与运行
+
+需要先安装 Rust。然后在本目录执行：
+
+```bash
+cargo run --release
+```
+
+每台要一起用的电脑都要安装并打开 DeskCross。界面会跟随系统语言，也可在“通用”里改成中文或 English。第一次启动时，在主机上点“作为主机启动”，在其他电脑上打开“连接”页，填入主机地址和配对码。连上之后，打开“屏幕布局”，拖动屏幕决定鼠标从哪一边跳过去。
+
+Ubuntu 上当前用户需要能读写输入设备。如果提示权限不足，把自己加入 `input` 组后重新登录：
+
+```bash
+sudo usermod -aG input "$USER"
+```
+
+macOS 需要在系统设置里允许 DeskCross 使用辅助功能。Windows 一般可直接运行；若杀毒软件拦截键鼠钩子，需要允许本程序。
+
+## 打包
+
+Ubuntu / Debian 安装包：
+
+```bash
+./package-deb.sh
+```
+
+产物在 `dist/deskcross_<版本>_amd64.deb`。
+
+macOS 应用包：
+
+```bash
+./package-mac.sh
+```
+
+产物在 `dist/DeskCross.app` 和对应的 zip。
+
+本地重新编译并启动：
+
+```bash
+./restart.sh
+```
+
+也可以直接：
+
+```bash
+cargo build --release
+```
+
+生成的程序在 `target/release/deskcross`（Windows 上是 `deskcross.exe`）。
+
+## 说明
+
+DeskCross 是独立实现的键鼠共用工具，协议与 Synergy 不互通。每台要一起使用的电脑都需要运行 DeskCross。

@@ -1,0 +1,5 @@
+/target
+/dist
+/.rea-evidence
+**/*.rs.bk
+.DS_Store

@@ -1,0 +1,55 @@
+[package]
+name = "deskcross"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Share one keyboard and mouse across Ubuntu, macOS, and Windows"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+arboard = "3"
+bincode = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+display-info = "0.5"
+futures = "0.3"
+hostname = "0.4"
+iced = { version = "0.14", features = ["tokio", "canvas"] }
+mdns-sd = "0.13"
+parking_lot = "0.12"
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+sys-locale = "0.3"
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = { version = "0.13", features = ["tokio"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = "0.24"
+foreign-types = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

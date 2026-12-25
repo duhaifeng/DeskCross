@@ -1,0 +1,111 @@
+use anyhow::Context;
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::sync::Arc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+pub struct Identity {
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+    pub fingerprint: String,
+}
+
+impl Identity {
+    pub fn load_or_create() -> anyhow::Result<Self> {
+        let dir = crate::config::Config::data_dir()?;
+        fs::create_dir_all(&dir)?;
+        let cert_path = dir.join("cert.der");
+        let key_path = dir.join("key.der");
+        if cert_path.exists() && key_path.exists() {
+            let cert_der = fs::read(&cert_path)?;
+            let key_der = fs::read(&key_path)?;
+            return Ok(Self {
+                fingerprint: fingerprint_of(&cert_der),
+                cert_der,
+                key_der,
+            });
+        }
+        let mut params = CertificateParams::new(vec!["deskcross.local".into()])?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "DeskCross");
+        params.distinguished_name = dn;
+        let key = KeyPair::generate()?;
+        let cert = params.self_signed(&key)?;
+        let cert_der = cert.der().to_vec();
+        let key_der = key.serialize_der();
+        fs::write(&cert_path, &cert_der)?;
+        fs::write(&key_path, &key_der)?;
+        Ok(Self {
+            fingerprint: fingerprint_of(&cert_der),
+            cert_der,
+            key_der,
+        })
+    }
+
+    pub fn acceptor(&self) -> anyhow::Result<TlsAcceptor> {
+        let cert = CertificateDer::from(self.cert_der.clone());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
+        let mut cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .context("invalid local certificate")?;
+        cfg.alpn_protocols = vec![b"deskcross/1".to_vec()];
+        Ok(TlsAcceptor::from(Arc::new(cfg)))
+    }
+
+    pub fn connector() -> anyhow::Result<TlsConnector> {
+        let mut cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"deskcross/1".to_vec()];
+        Ok(TlsConnector::from(Arc::new(cfg)))
+    }
+}
+
+pub fn fingerprint_of(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
