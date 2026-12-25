@@ -15,6 +15,7 @@ directories = "6"
 display-info = "0.5"
 futures = "0.3"
 hostname = "0.4"
+if-addrs = "0.13"
 iced = { version = "0.14", features = ["tokio", "canvas"] }
 mdns-sd = "0.13"
 parking_lot = "0.12"

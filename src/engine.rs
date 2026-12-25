@@ -191,9 +191,12 @@ fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Res
                     let result = match role {
                         Role::Server => run_server(shared.clone(), stop_rx.clone(), &mut cmd_rx).await,
                         Role::Client => {
+                            // 调用 src/discovery.rs 的 normalize_server_addr：补上默认端口
                             run_client(
                                 shared.clone(),
-                                server_addr.clone().unwrap_or_default(),
+                                crate::discovery::normalize_server_addr(
+                                    &server_addr.clone().unwrap_or_default(),
+                                ),
                                 stop_rx.clone(),
                                 &mut cmd_rx,
                             )

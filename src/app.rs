@@ -169,7 +169,10 @@ impl DeskCross {
                 self.persist();
             }
             Message::ConnectDiscovered(addr, port) => {
-                self.server_addr = format!("{addr}:{port}");
+                self.server_addr = match addr.parse() {
+                    Ok(ip) => crate::discovery::format_host_port(ip, port),
+                    Err(_) => format!("{addr}:{port}"),
+                };
                 self.page = Page::Connections;
             }
             Message::SelectScreen(id) => {
@@ -535,6 +538,7 @@ impl DeskCross {
         let local = row![
             column![
                 labeled(i18n::t(lang, Key::ComputerName), self.config.name.clone()),
+                labeled(i18n::t(lang, Key::LanAddr), crate::discovery::lan_labels()),
                 labeled(i18n::t(lang, Key::Port), self.config.port.to_string()),
                 labeled(i18n::t(lang, Key::Connected), peers),
             ]
