@@ -211,6 +211,48 @@ pub fn txt_addrs_value() -> String {
         .join(",")
 }
 
+/// 地址是否指向本机。界面连到这些地址时不能先停掉主机。
+pub fn is_local_target(addr: &str) -> bool {
+    let normalized = normalize_server_addr(addr);
+    let host = if let Ok(sock) = normalized.parse::<SocketAddr>() {
+        sock.ip().to_string()
+    } else {
+        normalized
+            .rsplit_once(':')
+            .map(|(host, _)| host.trim_matches(|c| c == '[' || c == ']').to_string())
+            .unwrap_or_else(|| normalized.clone())
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let mut ips = Vec::new();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ips.push(ip);
+    } else if let Ok(iter) = normalized.to_socket_addrs() {
+        ips.extend(iter.map(|item| item.ip()));
+    }
+    let mut local = advertise_ips();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            local.push(iface.ip());
+        }
+    }
+    ips.into_iter().any(|ip| {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            other => other,
+        };
+        ip.is_loopback()
+            || local.iter().any(|item| {
+                let item = match *item {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+                    other => other,
+                };
+                item == ip
+            })
+    })
+}
+
 pub fn connect_targets(addr: &str) -> Vec<String> {
     let addr = normalize_server_addr(addr);
     if addr.parse::<SocketAddr>().is_ok() {
@@ -322,6 +364,22 @@ mod tests {
     fn connect_targets_keep_literal_lan_ip() {
         let targets = connect_targets("192.168.10.1:24801");
         assert_eq!(targets, vec!["192.168.10.1:24801".to_string()]);
+    }
+
+    #[test]
+    fn local_targets_include_loopback_and_own_lan_ips() {
+        assert!(is_local_target("127.0.0.1:24801"));
+        assert!(is_local_target("127.0.0.1"));
+        assert!(is_local_target("localhost:24801"));
+        assert!(is_local_target("[::1]:24801"));
+        for ip in advertise_ips() {
+            assert!(
+                is_local_target(&format!("{ip}:24801")),
+                "{ip} should be treated as this computer"
+            );
+        }
+        assert!(!is_local_target("203.0.113.20:24801"));
+        assert!(!is_local_target("8.8.8.8:24801"));
     }
 
     #[test]

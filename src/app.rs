@@ -123,6 +123,14 @@ impl DeskCross {
             }
             Message::StartClient => {
                 self.error.clear();
+                // 调用 src/discovery.rs 的 is_local_target：连本机会先停主机，随后必然失败
+                if crate::discovery::is_local_target(self.server_addr.trim()) {
+                    self.error = i18n::t(self.lang(), Key::ConnectSelf).into();
+                    if self.engine.is_none() {
+                        return self.update(Message::StartServer);
+                    }
+                    return Task::none();
+                }
                 if let Some(engine) = self.engine.take() {
                     engine.stop();
                 }
