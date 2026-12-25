@@ -47,11 +47,15 @@ fn main() -> anyhow::Result<()> {
 fn run_headless(args: Args) -> anyhow::Result<()> {
     let config = config::Config::load_or_create()?;
     let lang = config.language.resolve();
-    let handle = if args.server {
-        engine::start_server(config)?
-    } else {
-        engine::start_client(config, args.connect.unwrap())?
-    };
+    // 调用 src/engine.rs 的 start；--server 表示把本机设为主机
+    let handle = engine::start(config)?;
+    if args.server {
+        let id = handle.config.lock().id.clone();
+        handle.set_primary(id);
+    }
+    if let Some(addr) = args.connect {
+        handle.connect(addr);
+    }
     println!("{}", crate::i18n::status(lang, &handle.status.borrow().message));
     let mut last = handle.status.borrow().message.clone();
     loop {

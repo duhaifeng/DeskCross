@@ -41,6 +41,7 @@ pub struct LayoutCanvas {
     pub tiles: Vec<Tile>,
     pub lang: Lang,
     pub menu_open: bool,
+    pub pan: Vector,
 }
 
 impl LayoutCanvas {
@@ -68,6 +69,32 @@ pub struct DragState {
     pan_grab: Point,
 }
 
+/// 计算让全部屏幕外框落在画布中央时的平移量。
+pub fn pan_to_center_tiles(tiles: &[Tile]) -> Vector {
+    if tiles.is_empty() {
+        return Vector::ZERO;
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for tile in tiles {
+        min_x = min_x.min(tile.x as f32);
+        min_y = min_y.min(tile.y as f32);
+        max_x = max_x.max(tile.x as f32 + TILE_W);
+        max_y = max_y.max(tile.y as f32 + TILE_H);
+    }
+    let (local_x, local_y) = tiles
+        .iter()
+        .find(|tile| tile.local)
+        .map(|tile| (tile.x as f32, tile.y as f32))
+        .unwrap_or((0.0, 0.0));
+    Vector::new(
+        local_x + TILE_W / 2.0 - (min_x + max_x) / 2.0,
+        local_y + TILE_H / 2.0 - (min_y + max_y) / 2.0,
+    )
+}
+
 impl Program<Message> for LayoutCanvas {
     type State = DragState;
 
@@ -89,13 +116,21 @@ impl Program<Message> for LayoutCanvas {
                 }
                 if state.panning {
                     state.panning = false;
-                    return Some(Action::request_redraw());
+                    return Some(
+                        Action::publish(Message::SetCanvasPan {
+                            x: state.pan.x,
+                            y: state.pan.y,
+                            save: true,
+                        })
+                        .and_capture(),
+                    );
                 }
             }
             return None;
         };
         state.cursor = pos;
-        let view = self.view_offset(bounds.size(), state.pan);
+        let pan = current_pan(self.pan, state);
+        let view = self.view_offset(bounds.size(), pan);
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if self.menu_open {
@@ -118,14 +153,22 @@ impl Program<Message> for LayoutCanvas {
                     Some(Action::publish(Message::SelectScreen(tile.id.clone())).and_capture())
                 } else {
                     state.panning = true;
-                    state.pan_grab = Point::new(pos.x - state.pan.x, pos.y - state.pan.y);
+                    state.pan = pan;
+                    state.pan_grab = Point::new(pos.x - pan.x, pos.y - pan.y);
                     Some(Action::request_redraw().and_capture())
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if state.panning {
                     state.pan = Vector::new(pos.x - state.pan_grab.x, pos.y - state.pan_grab.y);
-                    Some(Action::request_redraw().and_capture())
+                    Some(
+                        Action::publish(Message::SetCanvasPan {
+                            x: state.pan.x,
+                            y: state.pan.y,
+                            save: false,
+                        })
+                        .and_capture(),
+                    )
                 } else if state.dragging.is_some() {
                     Some(Action::request_redraw().and_capture())
                 } else {
@@ -135,15 +178,18 @@ impl Program<Message> for LayoutCanvas {
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.panning {
                     state.panning = false;
-                    return Some(Action::request_redraw().and_capture());
+                    return Some(
+                        Action::publish(Message::SetCanvasPan {
+                            x: state.pan.x,
+                            y: state.pan.y,
+                            save: true,
+                        })
+                        .and_capture(),
+                    );
                 }
                 let id = state.dragging.take()?;
                 let x = (pos.x - state.grab.x - view.x).round() as i32;
                 let y = (pos.y - state.grab.y - view.y).round() as i32;
-                // 拖动本机屏幕时抵消居中基准的变化，避免整个画面跳动
-                if let Some(tile) = self.tiles.iter().find(|t| t.id == id && t.local) {
-                    state.pan = state.pan + Vector::new((x - tile.x) as f32, (y - tile.y) as f32);
-                }
                 Some(Action::publish(Message::MoveScreen { id, x, y }).and_capture())
             }
             _ => None,
@@ -159,7 +205,7 @@ impl Program<Message> for LayoutCanvas {
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let view = self.view_offset(bounds.size(), state.pan);
+        let view = self.view_offset(bounds.size(), current_pan(self.pan, state));
         draw_grid(&mut frame, bounds.size(), view);
         let hover = cursor
             .position_in(bounds)
@@ -193,7 +239,7 @@ impl Program<Message> for LayoutCanvas {
         let Some(pos) = cursor.position_in(bounds) else {
             return mouse::Interaction::default();
         };
-        let view = self.view_offset(bounds.size(), state.pan);
+        let view = self.view_offset(bounds.size(), current_pan(self.pan, state));
         if let Some(tile) = hit_tile(&self.tiles, pos, view, None) {
             if hit_menu_button(pos, tile_origin(tile, view)) {
                 return mouse::Interaction::Pointer;
@@ -201,6 +247,14 @@ impl Program<Message> for LayoutCanvas {
             return mouse::Interaction::Grab;
         }
         mouse::Interaction::default()
+    }
+}
+
+fn current_pan(saved: Vector, state: &DragState) -> Vector {
+    if state.panning {
+        state.pan
+    } else {
+        saved
     }
 }
 
@@ -376,5 +430,24 @@ mod tests {
         let button = menu_button_center(origin);
         assert!(hit_menu_button(button, origin));
         assert!(!hit_menu_button(Point::new(origin.x + 8.0, origin.y + 8.0), origin));
+    }
+
+    #[test]
+    fn center_pan_puts_all_screens_in_the_middle() {
+        let local = tile(0, 0);
+        let mut remote = tile(200, 40);
+        remote.id = "b".into();
+        remote.local = false;
+        let pan = pan_to_center_tiles(&[local.clone(), remote.clone()]);
+        let view = Vector::new(
+            pan.x + (800.0 - TILE_W) / 2.0 - local.x as f32,
+            pan.y + (600.0 - TILE_H) / 2.0 - local.y as f32,
+        );
+        let left = local.x as f32 + view.x;
+        let right = remote.x as f32 + TILE_W + view.x;
+        let top = local.y as f32 + view.y;
+        let bottom = remote.y as f32 + TILE_H + view.y;
+        assert!(((left + right) / 2.0 - 400.0).abs() < 0.1);
+        assert!(((top + bottom) / 2.0 - 300.0).abs() < 0.1);
     }
 }

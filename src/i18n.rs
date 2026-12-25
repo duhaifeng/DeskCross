@@ -87,8 +87,8 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::NoNearby) => "No other DeskCross computers found. Make sure the other computer is running with Discoverable turned on.",
         (Lang::Zh, Key::FillAddress) => "填入地址",
         (Lang::En, Key::FillAddress) => "Use address",
-        (Lang::Zh, Key::ConnectionsHint) => "一台电脑作为主机分享键鼠，其他电脑填写主机 IP 即可连接。",
-        (Lang::En, Key::ConnectionsHint) => "One computer shares its keyboard and mouse. Others join by entering the host IP.",
+        (Lang::Zh, Key::ConnectionsHint) => "在任意一台电脑上填写另一台的 IP 即可连接。主机以最后一次“设为主机”为准。",
+        (Lang::En, Key::ConnectionsHint) => "Enter the other computer's IP on either side. The most recent \"Make this primary\" decides the primary.",
         (Lang::Zh, Key::LocalInfo) => "本机信息",
         (Lang::En, Key::LocalInfo) => "This computer",
         (Lang::Zh, Key::ComputerName) => "电脑名称",
@@ -99,12 +99,12 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::Port) => "Port",
         (Lang::Zh, Key::Connected) => "已连接",
         (Lang::En, Key::Connected) => "Connected",
-        (Lang::Zh, Key::ConnectServer) => "连接到主机",
-        (Lang::En, Key::ConnectServer) => "Connect to server",
-        (Lang::Zh, Key::ServerAddrHint) => "主机 IP，例如 192.168.10.1",
-        (Lang::En, Key::ServerAddrHint) => "Host IP, e.g. 192.168.10.1",
-        (Lang::Zh, Key::ConnectSelf) => "不能连接本机。这台电脑已经是主机，请在另一台电脑上填写本页的局域网地址。",
-        (Lang::En, Key::ConnectSelf) => "This computer cannot connect to itself. Leave it as the host, and connect from the other computer with the LAN address on this page.",
+        (Lang::Zh, Key::ConnectServer) => "连接电脑",
+        (Lang::En, Key::ConnectServer) => "Connect computer",
+        (Lang::Zh, Key::ServerAddrHint) => "对方 IP，例如 192.168.10.1",
+        (Lang::En, Key::ServerAddrHint) => "Other computer's IP, e.g. 192.168.10.1",
+        (Lang::Zh, Key::ConnectSelf) => "不能连接本机。请填写另一台电脑的地址。",
+        (Lang::En, Key::ConnectSelf) => "This computer cannot connect to itself. Enter the other computer's address.",
         (Lang::Zh, Key::Discover) => "发现",
         (Lang::En, Key::Discover) => "Discovery",
         (Lang::Zh, Key::Emergency) => "紧急收回",
@@ -209,21 +209,23 @@ pub fn status(lang: Lang, raw: &str) -> String {
             Lang::En => format!("Stopped: {err}"),
         };
     }
+    if let Some(err) = raw.strip_prefix("status.connect_err:") {
+        return match lang {
+            Lang::Zh => format!("连接失败: {err}"),
+            Lang::En => format!("Connection failed: {err}"),
+        };
+    }
     match raw {
         "status.idle" => pick(lang, "未启动", "Not started"),
         "status.stopped" => pick(lang, "已停止", "Stopped"),
-        "status.server_started" => {
-            pick(lang, "主机已启动，等待其他电脑连接", "Server started, waiting for other computers")
-        }
-        "status.switching_primary" => pick(lang, "正在切换主机", "Switching primary computer"),
-        "status.connecting" => pick(lang, "正在连接主机", "Connecting to server"),
+        "status.started" => pick(lang, "已启动，等待连接", "Started, waiting for connections"),
+        "status.primary_changed" => pick(lang, "主机已切换", "Primary computer changed"),
         "status.released" => pick(lang, "已收回键鼠", "Keyboard and mouse returned"),
         "status.controlling" => pick(
             lang,
             "正在控制另一台电脑，按 Ctrl+Alt+Shift+Esc 收回",
             "Controlling another computer. Press Ctrl+Alt+Shift+Esc to return",
         ),
-        "status.connected" => pick(lang, "已连接到主机", "Connected to server"),
         "status.being_controlled" => pick(lang, "正在接受远程键鼠", "Receiving remote keyboard and mouse"),
         "status.remote_ended" => pick(lang, "远程控制已结束", "Remote control ended"),
         "status.local" => pick(lang, "本机", "This computer"),

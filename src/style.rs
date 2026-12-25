@@ -209,3 +209,42 @@ impl Program<Message> for Icon {
         vec![frame.into_geometry()]
     }
 }
+
+/// 画布右下角“全部居中”按钮上的图标。
+pub struct CenterIcon;
+
+impl Program<Message> for CenterIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let stroke = Stroke {
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default().with_width(1.6).with_color(TEXT)
+        };
+        let path = Path::new(|p| {
+            p.move_to(Point::new(3.0, 7.0));
+            p.line_to(Point::new(3.0, 3.0));
+            p.line_to(Point::new(7.0, 3.0));
+            p.move_to(Point::new(11.0, 3.0));
+            p.line_to(Point::new(15.0, 3.0));
+            p.line_to(Point::new(15.0, 7.0));
+            p.move_to(Point::new(15.0, 11.0));
+            p.line_to(Point::new(15.0, 15.0));
+            p.line_to(Point::new(11.0, 15.0));
+            p.move_to(Point::new(7.0, 15.0));
+            p.line_to(Point::new(3.0, 15.0));
+            p.line_to(Point::new(3.0, 11.0));
+        });
+        frame.stroke(&path, stroke);
+        vec![frame.into_geometry()]
+    }
+}

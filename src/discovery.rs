@@ -72,6 +72,12 @@ fn browse_into(daemon: &ServiceDaemon, found: Arc<Mutex<HashMap<String, Discover
                 let Some(ip) = pick_peer_addr(&addrs, &local_nets()) else {
                     continue;
                 };
+                // 调用本文件的 is_local_target：本机多网卡时每个地址都是自己，附近列表不能出现本机
+                if is_local_target(&ip.to_string())
+                    || addrs.iter().any(|addr| is_local_target(&addr.to_string()))
+                {
+                    continue;
+                }
                 let item = Discovered {
                     name: info.get_fullname().to_string(),
                     addr: ip.to_string(),
@@ -390,46 +396,44 @@ mod tests {
     }
 
     #[test]
-    fn browse_sees_advertised_lan_ip() {
+    fn browse_hides_this_computer_even_with_multiple_lan_ips() {
+        let ips: Vec<String> = advertise_ips().into_iter().map(|ip| ip.to_string()).collect();
+        assert!(!ips.is_empty());
         let _server = Discovery::start("deskcross-browse-test", "browsetestid01", 24819).unwrap();
         let browser = Discovery::browse().unwrap();
-        let mut found = None;
-        for _ in 0..25 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            if let Some(item) = browser
-                .snapshot()
-                .into_iter()
-                .find(|item| item.name.contains("deskcross-browse-test"))
-            {
-                found = Some(item);
-                break;
-            }
-        }
-        let item = found.expect("service not discovered");
-        let ips: Vec<String> = advertise_ips().into_iter().map(|ip| ip.to_string()).collect();
-        assert!(
-            ips.contains(&item.addr),
-            "discovered {} not in {:?}",
-            item.addr,
-            ips
-        );
         let daemon = mdns_sd::ServiceDaemon::new().unwrap();
         let recv = daemon.browse(SERVICE_TYPE).unwrap();
+        let mut advertised = false;
         let mut host = String::new();
+        let mut seen_local = false;
         for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if browser
+                .snapshot()
+                .into_iter()
+                .any(|item| item.name.contains("deskcross-browse-test") || ips.contains(&item.addr))
+            {
+                seen_local = true;
+            }
             if let Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) =
-                recv.recv_timeout(std::time::Duration::from_millis(200))
+                recv.recv_timeout(std::time::Duration::from_millis(50))
             {
                 if info.get_fullname().contains("deskcross-browse-test") {
+                    advertised = true;
                     host = info.get_hostname().to_string();
-                    break;
                 }
             }
         }
         let _ = daemon.shutdown();
+        assert!(advertised, "local service was not advertised");
         assert!(
             host.starts_with("deskcross-"),
             "service host {host} still uses the system hostname"
+        );
+        assert!(
+            !seen_local,
+            "nearby discovery listed this computer: {:?}",
+            browser.snapshot()
         );
     }
 }

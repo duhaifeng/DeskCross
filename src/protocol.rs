@@ -1,18 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-/// 4：连接只校验协议版本，不再使用配对码。
-pub const PROTOCOL_VERSION: u16 = 4;
+/// 5：连接方向与主机身份无关，主机按最后一次设定时间决定。
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const DEFAULT_PORT: u16 = 3333;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const HEARTBEAT_MS: u64 = 2000;
 pub const CLIPBOARD_LIMIT: usize = 128 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Role {
-    Server,
-    Client,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edge {
@@ -56,9 +50,7 @@ pub enum Message {
         accepted: bool,
         reason: String,
     },
-    Heartbeat {
-        ts_ms: u64,
-    },
+    /// 定时上报屏幕尺寸，同时作为心跳。
     ScreenInfo {
         width: u32,
         height: u32,
@@ -93,16 +85,17 @@ pub enum Message {
         text: String,
     },
     Release,
-    SetPrimary {
+    /// 发送方认定的主机；`addr` 供还没连上主机的电脑拨号。
+    Primary {
         id: String,
-    },
-    BecomePrimary,
-    FollowPrimary {
+        at: u64,
         addr: String,
     },
     LayoutSync {
         layout: crate::layout::Layout,
     },
+    /// 对方在界面里移除了本机，不要再自动重连。
+    Removed,
 }
 
 pub fn encode_frame(msg: &Message) -> anyhow::Result<Vec<u8>> {
@@ -125,15 +118,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn primary_switch_messages_roundtrip() {
-        let set = Message::SetPrimary { id: "mac".into() };
-        let decoded = decode_payload(&bincode::serialize(&set).unwrap()).unwrap();
-        assert!(matches!(decoded, Message::SetPrimary { id } if id == "mac"));
-
-        let follow = Message::FollowPrimary {
+    fn primary_message_roundtrip() {
+        let msg = Message::Primary {
+            id: "mac".into(),
+            at: 7,
             addr: "192.168.1.8:3333".into(),
         };
-        let decoded = decode_payload(&bincode::serialize(&follow).unwrap()).unwrap();
-        assert!(matches!(decoded, Message::FollowPrimary { addr } if addr == "192.168.1.8:3333"));
+        let decoded = decode_payload(&bincode::serialize(&msg).unwrap()).unwrap();
+        assert!(matches!(decoded, Message::Primary { id, at: 7, addr } if id == "mac" && addr == "192.168.1.8:3333"));
     }
 }

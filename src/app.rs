@@ -1,10 +1,10 @@
-use crate::config::Config;
+use crate::config::{Config, TrustedPeer};
 use crate::discovery::{Discovered, Discovery};
-use crate::engine::{start_client, start_server, EngineHandle, EngineStatus};
+use crate::engine::{start, EngineHandle, EngineStatus};
 use crate::i18n::{self, Key, Lang, LanguagePref};
 use crate::layout_canvas::{LayoutCanvas, Tile};
 use crate::platform;
-use crate::style::{self, Icon};
+use crate::style::{self, CenterIcon, Icon};
 use iced::widget::{
     button, canvas, column, container, mouse_area, opaque, pick_list, pin, row, scrollable, stack,
     text, text_input, toggler, Space,
@@ -37,8 +37,8 @@ pub struct DeskCross {
 #[derive(Debug, Clone)]
 pub enum Message {
     Show(Page),
-    StartServer,
-    StartClient,
+    StartEngine,
+    Connect,
     AddrChanged(String),
     NameChanged(String),
     PortChanged(String),
@@ -55,6 +55,8 @@ pub enum Message {
     ComputerPreferences(String),
     RemoveComputer(String),
     LanguageChanged(LanguagePref),
+    SetCanvasPan { x: f32, y: f32, save: bool },
+    CenterScreens,
     Tick,
 }
 
@@ -70,8 +72,13 @@ impl DeskCross {
             trusted: Vec::new(),
             language: LanguagePref::System,
             primary_id: "local".into(),
+            primary_at: 0,
+            canvas_pan_x: 0.0,
+            canvas_pan_y: 0.0,
         });
         config.ensure_local_screen();
+        // 调用 src/config.rs 的 ensure_primary：画布上还在的 primary 继续沿用
+        config.ensure_primary();
         let name_input = config.name.clone();
         let port_input = config.port.to_string();
         (
@@ -89,7 +96,7 @@ impl DeskCross {
                 browser: Discovery::browse().ok(),
                 discovered: Vec::new(),
             },
-            Task::done(Message::StartServer),
+            Task::done(Message::StartEngine),
         )
     }
 
@@ -99,14 +106,13 @@ impl DeskCross {
                 self.page = page;
                 self.screen_menu = None;
             }
-            Message::StartServer => {
+            Message::StartEngine => {
                 self.error.clear();
                 if let Some(engine) = self.engine.take() {
                     engine.stop();
                 }
-                self.config.primary_id = self.config.id.clone();
-                self.persist();
-                match start_server(self.config.clone()) {
+                // 调用 src/engine.rs 的 start
+                match start(self.config.clone()) {
                     Ok(handle) => {
                         self.status = handle.status.borrow().clone();
                         self.engine = Some(handle);
@@ -114,27 +120,19 @@ impl DeskCross {
                     Err(err) => self.error = err.to_string(),
                 }
             }
-            Message::StartClient => {
+            Message::Connect => {
+                if self.engine.is_none() {
+                    let _ = self.update(Message::StartEngine);
+                }
                 self.error.clear();
                 // 调用 src/discovery.rs 的 normalize_server_addr：只填 IP 时补上默认端口
                 self.server_addr = crate::discovery::normalize_server_addr(self.server_addr.trim());
-                // 调用 src/discovery.rs 的 is_local_target：连本机会先停主机，随后必然失败
+                // 调用 src/discovery.rs 的 is_local_target
                 if crate::discovery::is_local_target(&self.server_addr) {
                     self.error = i18n::t(self.lang(), Key::ConnectSelf).into();
-                    if self.engine.is_none() {
-                        return self.update(Message::StartServer);
-                    }
-                    return Task::none();
-                }
-                if let Some(engine) = self.engine.take() {
-                    engine.stop();
-                }
-                match start_client(self.config.clone(), self.server_addr.clone()) {
-                    Ok(handle) => {
-                        self.status = handle.status.borrow().clone();
-                        self.engine = Some(handle);
-                    }
-                    Err(err) => self.error = err.to_string(),
+                } else if let Some(engine) = &self.engine {
+                    // 调用 src/engine.rs 的 EngineHandle::connect
+                    engine.connect(self.server_addr.clone());
                 }
             }
             Message::AddrChanged(v) => self.server_addr = v,
@@ -178,7 +176,24 @@ impl DeskCross {
             }
             Message::CloseScreenMenu => self.screen_menu = None,
             Message::MoveScreen { id, x, y } => {
+                let previous = self
+                    .config
+                    .layout
+                    .screens
+                    .iter()
+                    .find(|screen| screen.id == id)
+                    .map(|screen| (screen.x, screen.y));
                 self.config.layout.move_screen(&id, x, y);
+                // 拖动本机屏幕时抵消居中基准的变化，避免整个画面跳动
+                if id == self.config.id {
+                    if let (Some((old_x, old_y)), Some(screen)) = (
+                        previous,
+                        self.config.layout.screens.iter().find(|screen| screen.id == id),
+                    ) {
+                        self.config.canvas_pan_x += (screen.x - old_x) as f32;
+                        self.config.canvas_pan_y += (screen.y - old_y) as f32;
+                    }
+                }
                 self.selected = Some(id);
                 self.persist();
             }
@@ -195,71 +210,33 @@ impl DeskCross {
                 if online {
                     return Task::none();
                 }
-                // 本机仍是主机且还有其他电脑在线时继续监听，避免重试把现有连接拆掉
-                if self.status.role == Some(crate::protocol::Role::Server)
-                    && self.engine.is_some()
-                    && !self.status.peers.is_empty()
-                {
-                    return Task::none();
-                }
-                // 本机已连着主机时，其他屏幕由主机维持，不再改连到某一台电脑
-                if self.status.role == Some(crate::protocol::Role::Client) && self.engine.is_some() {
-                    return Task::none();
-                }
-                if let Some(peer) = self.config.trusted.iter().find(|p| p.id == id) {
-                    if peer.addr.is_empty() {
-                        self.error = i18n::t(self.lang(), Key::NoNearby).into();
-                    } else {
-                        let port = if peer.port == 0 {
-                            crate::protocol::DEFAULT_PORT
-                        } else {
-                            peer.port
-                        };
-                        // 调用 src/discovery.rs 的 format_host_port：IPv6 地址需要方括号
-                        self.server_addr = match peer.addr.parse() {
-                            Ok(ip) => crate::discovery::format_host_port(ip, port),
-                            Err(_) => format!("{}:{port}", peer.addr),
-                        };
-                        return self.update(Message::StartClient);
+                // 调用 src/config.rs 的 TrustedPeer::socket_addr
+                match self.config.trusted.iter().find(|p| p.id == id).and_then(TrustedPeer::socket_addr) {
+                    Some(addr) => {
+                        self.server_addr = addr;
+                        return self.update(Message::Connect);
                     }
-                } else {
-                    self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                    None => self.error = i18n::t(self.lang(), Key::NoNearby).into(),
                 }
             }
             Message::MakePrimary(id) => {
                 self.selected = Some(id.clone());
                 self.screen_menu = None;
                 self.error.clear();
-                if let Some(engine) = &self.engine {
-                    if id == self.config.id && self.status.role == Some(crate::protocol::Role::Server) {
-                        return Task::none();
-                    }
-                    if self.status.role == Some(crate::protocol::Role::Server) && id != self.config.id {
-                        let online = self.config.layout.screens.iter().any(|screen| {
-                            screen.id == id && self.status.peers.iter().any(|name| name == &screen.name)
-                        });
-                        if !online {
-                            self.error = i18n::t(self.lang(), Key::NoNearby).into();
-                            return Task::none();
-                        }
-                    }
-                    engine.set_primary(id);
-                } else if id == self.config.id {
-                    return self.update(Message::StartServer);
-                } else if let Some(peer) = self.config.trusted.iter().find(|p| p.id == id) {
-                    if peer.addr.is_empty() {
-                        self.error = i18n::t(self.lang(), Key::NoNearby).into();
-                    } else {
-                        let port = if peer.port == 0 {
-                            crate::protocol::DEFAULT_PORT
-                        } else {
-                            peer.port
-                        };
-                        self.server_addr = format!("{}:{port}", peer.addr);
-                        return self.update(Message::StartClient);
-                    }
-                } else {
+                let online = self.config.layout.screens.iter().any(|screen| {
+                    screen.id == id && self.status.peers.iter().any(|name| name == &screen.name)
+                });
+                // 本机是主机时只能交给在线的电脑，避免交出去后没人接
+                if self.config.primary_id == self.config.id && id != self.config.id && !online {
                     self.error = i18n::t(self.lang(), Key::NoNearby).into();
+                    return Task::none();
+                }
+                if self.engine.is_none() {
+                    let _ = self.update(Message::StartEngine);
+                }
+                if let Some(engine) = &self.engine {
+                    // 调用 src/engine.rs 的 EngineHandle::set_primary
+                    engine.set_primary(id);
                 }
             }
             Message::ComputerPreferences(id) => {
@@ -282,10 +259,42 @@ impl DeskCross {
                 if self.selected.as_deref() == Some(id.as_str()) {
                     self.selected = None;
                 }
+                let removed_primary = self.config.primary_id == id;
+                // 调用 src/config.rs 的 ensure_primary：删掉的若是 primary，改回本机
+                self.config.ensure_primary();
                 self.persist();
+                if removed_primary {
+                    if let Some(engine) = &self.engine {
+                        engine.set_primary(self.config.id.clone());
+                    }
+                }
             }
             Message::LanguageChanged(pref) => {
                 self.config.language = pref;
+                self.persist();
+            }
+            Message::SetCanvasPan { x, y, save } => {
+                self.config.canvas_pan_x = x;
+                self.config.canvas_pan_y = y;
+                if save {
+                    self.persist();
+                }
+            }
+            Message::CenterScreens => {
+                self.screen_menu = None;
+                let tiles: Vec<Tile> = self
+                    .config
+                    .layout
+                    .screens
+                    .iter()
+                    .map(|screen| {
+                        Tile::from_screen(screen, &self.config.id, true, false)
+                    })
+                    .collect();
+                // 调用 src/layout_canvas.rs 的 pan_to_center_tiles：按全部屏幕外框计算平移
+                let pan = crate::layout_canvas::pan_to_center_tiles(&tiles);
+                self.config.canvas_pan_x = pan.x;
+                self.config.canvas_pan_y = pan.y;
                 self.persist();
             }
             Message::Tick => {
@@ -294,9 +303,8 @@ impl DeskCross {
                     let live = engine.config.lock().clone();
                     self.config.layout = live.layout;
                     self.config.trusted = live.trusted;
-                    if !self.status.primary_id.is_empty() {
-                        self.config.primary_id = self.status.primary_id.clone();
-                    }
+                    self.config.primary_id = live.primary_id;
+                    self.config.primary_at = live.primary_at;
                     if !self.status.running {
                         self.engine = None;
                     }
@@ -314,6 +322,12 @@ impl DeskCross {
     }
 
     fn persist(&mut self) {
+        // 主机关系由引擎维护，界面的旧副本不能覆盖它
+        if let Some(engine) = &self.engine {
+            let live = engine.config.lock();
+            self.config.primary_id = live.primary_id.clone();
+            self.config.primary_at = live.primary_at;
+        }
         if let Err(err) = self.config.save() {
             self.error = err.to_string();
             return;
@@ -472,11 +486,29 @@ impl DeskCross {
             tiles: tiles.clone(),
             lang,
             menu_open: self.screen_menu.is_some(),
+            pan: iced::Vector::new(self.config.canvas_pan_x, self.config.canvas_pan_y),
         })
         .width(Length::Fill)
         .height(Length::Fill);
         // 画布始终放在 stack 底层，打开菜单时不要换成另一种控件，否则平移状态会被清掉
-        let mut board_body = stack![canvas_view]
+        let mut board_body = stack![
+            canvas_view,
+            container(
+                button(
+                    canvas(CenterIcon)
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(18.0)),
+                )
+                .padding(10)
+                .on_press(Message::CenterScreens)
+                .style(style::ghost_btn),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End)
+            .padding(14),
+        ]
             .width(Length::Fill)
             .height(Length::Fill);
         if let Some((id, x, y)) = &self.screen_menu {
@@ -596,7 +628,7 @@ impl DeskCross {
                             .style(style::field),
                         button(text(i18n::t(lang, Key::ConnectServer)).size(13))
                             .padding([9, 16])
-                            .on_press(Message::StartClient)
+                            .on_press(Message::Connect)
                             .style(style::primary_btn),
                     ]
                     .spacing(10),
