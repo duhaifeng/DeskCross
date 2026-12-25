@@ -337,7 +337,7 @@ impl DeskCross {
             style::MUTED
         };
 
-        let mut footer_body = column![
+        let footer_body = column![
             row![
                 container(Space::new())
                     .width(Length::Fixed(8.0))
@@ -352,15 +352,6 @@ impl DeskCross {
                 .color(style::MUTED),
         ]
         .spacing(9);
-        if self.status.running {
-            footer_body = footer_body.push(
-                button(text(i18n::t(lang, Key::StopSharing)).size(13).width(Length::Fill).center())
-                    .width(Length::Fill)
-                    .padding([9, 10])
-                    .on_press(Message::Stop)
-                    .style(style::danger_btn),
-            );
-        }
         let footer = container(footer_body)
         .padding(12)
         .width(Length::Fill)
@@ -452,31 +443,24 @@ impl DeskCross {
         let board_body: Element<'_, Message> = if let Some((id, x, y)) = &self.screen_menu {
             let tile = tiles.iter().find(|tile| tile.id == *id);
             let mut menu = column![].spacing(2).padding(6);
-            if tile.is_some_and(|tile| !tile.primary) {
-                menu = menu.push(menu_item(
-                    i18n::t(lang, Key::MakePrimary),
-                    Message::MakePrimary(id.clone()),
-                ));
-            }
-            menu = menu.push(menu_item(
-                i18n::t(lang, Key::ComputerPreferences),
-                Message::ComputerPreferences(id.clone()),
-            ));
-            if tile.is_some_and(|tile| !tile.local) {
-                menu = menu.push(menu_item(
-                    i18n::t(lang, Key::RemoveComputer),
-                    Message::RemoveComputer(id.clone()),
-                ));
+            for key in computer_menu_keys(tile.is_some_and(|tile| tile.local)) {
+                let message = match key {
+                    Key::MakePrimary => Message::MakePrimary(id.clone()),
+                    Key::ComputerPreferences => Message::ComputerPreferences(id.clone()),
+                    Key::RemoveComputer => Message::RemoveComputer(id.clone()),
+                    _ => continue,
+                };
+                menu = menu.push(menu_item(i18n::t(lang, key), message));
             }
             stack![
                 canvas_view,
                 mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
                     .on_press(Message::CloseScreenMenu),
-                opaque(
-                    pin(container(menu).style(|_| panel(Color::from_rgb8(32, 33, 40), style::BORDER, 10.0)))
-                        .x(*x)
-                        .y(*y),
-                ),
+                pin(opaque(
+                    container(menu).style(|_| panel(Color::from_rgb8(32, 33, 40), style::BORDER, 10.0)),
+                ))
+                .x(*x)
+                .y(*y),
             ]
             .into()
         } else {
@@ -889,6 +873,30 @@ fn error_text(lang: Lang, error: &str) -> Element<'_, Message> {
     }
 }
 
+fn computer_menu_keys(local: bool) -> Vec<Key> {
+    let mut keys = vec![Key::MakePrimary, Key::ComputerPreferences];
+    if !local {
+        keys.push(Key::RemoveComputer);
+    }
+    keys
+}
+
 fn short_name(name: &str) -> String {
     name.split('.').next().unwrap_or(name).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_menu_always_offers_make_primary() {
+        let local = computer_menu_keys(true);
+        let remote = computer_menu_keys(false);
+        assert!(matches!(local.first(), Some(Key::MakePrimary)));
+        assert!(matches!(remote.first(), Some(Key::MakePrimary)));
+        assert!(local.iter().any(|key| matches!(key, Key::ComputerPreferences)));
+        assert!(!local.iter().any(|key| matches!(key, Key::RemoveComputer)));
+        assert!(remote.iter().any(|key| matches!(key, Key::RemoveComputer)));
+    }
 }
