@@ -3,7 +3,7 @@ use anyhow::Result;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -25,15 +25,17 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    pub fn start(instance: &str, port: u16) -> Result<Self> {
+    pub fn start(instance: &str, id: &str, port: u16) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
-        let host = format!("{}.local.", hostname::get()?.to_string_lossy());
+        // 调用本文件的 service_host：不用系统主机名，避免和 Avahi 抢 xdd-ubuntu.local
+        let host = service_host(id);
         let ips = advertise_ips();
-        // 调用本文件的 advertise_ips：只公布物理网卡地址，避免解析到 docker/virbr
+        let txt = [("addrs", txt_addrs_value())];
+        // 调用本文件的 advertise_ips / txt_addrs_value：公布物理网卡地址，并写进 TXT 防止 cache-flush 丢地址
         let info = if ips.is_empty() {
-            ServiceInfo::new(SERVICE_TYPE, instance, &host, "", port, None)?.enable_addr_auto()
+            ServiceInfo::new(SERVICE_TYPE, instance, &host, "", port, &txt[..])?.enable_addr_auto()
         } else {
-            ServiceInfo::new(SERVICE_TYPE, instance, &host, ips.as_slice(), port, None)?
+            ServiceInfo::new(SERVICE_TYPE, instance, &host, ips.as_slice(), port, &txt[..])?
         };
         daemon.register(info)?;
         let found = Arc::new(Mutex::new(HashMap::new()));
@@ -58,7 +60,14 @@ fn browse_into(daemon: &ServiceDaemon, found: Arc<Mutex<HashMap<String, Discover
     std::thread::spawn(move || {
         while let Ok(ev) = recv.recv() {
             if let ServiceEvent::ServiceResolved(info) = ev {
-                let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
+                let mut addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
+                if let Some(txt) = info.get_property_val_str("addrs") {
+                    for part in txt.split(',') {
+                        if let Ok(ip) = part.trim().parse() {
+                            addrs.push(ip);
+                        }
+                    }
+                }
                 // 调用本文件的 pick_peer_addr / local_nets：优先选和本机同一局域网的 IPv4
                 let Some(ip) = pick_peer_addr(&addrs, &local_nets()) else {
                     continue;
@@ -185,6 +194,60 @@ pub fn lan_labels() -> String {
         .join(", ")
 }
 
+pub fn service_host(id: &str) -> String {
+    let compact: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    format!("deskcross-{compact}.local.")
+}
+
+pub fn txt_addrs_value() -> String {
+    advertise_ips()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn connect_targets(addr: &str) -> Vec<String> {
+    let addr = normalize_server_addr(addr);
+    if addr.parse::<SocketAddr>().is_ok() {
+        return vec![addr];
+    }
+    let port = addr
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .unwrap_or(crate::protocol::DEFAULT_PORT);
+    let mut ips = Vec::new();
+    if let Ok(iter) = addr.to_socket_addrs() {
+        for item in iter {
+            if !ips.contains(&item.ip()) {
+                ips.push(item.ip());
+            }
+        }
+    }
+    let local = local_nets();
+    let mut ordered = Vec::new();
+    // 调用本文件的 pick_peer_addr：主机名若被解析到 Docker/WiFi 地址，仍优先同一网段
+    if let Some(best) = pick_peer_addr(&ips, &local) {
+        ordered.push(best);
+    }
+    for ip in ips {
+        if !ordered.contains(&ip) && !ip.is_loopback() {
+            ordered.push(ip);
+        }
+    }
+    if ordered.is_empty() {
+        return vec![addr];
+    }
+    ordered
+        .into_iter()
+        .map(|ip| format_host_port(ip, port))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,8 +295,38 @@ mod tests {
     }
 
     #[test]
+    fn service_host_is_not_system_hostname() {
+        let host = service_host("cbc216d1-1114-41a4-a860-df0ba8ec51e6");
+        let system = format!(
+            "{}.local.",
+            hostname::get().unwrap().to_string_lossy().to_lowercase()
+        );
+        assert_ne!(host.to_lowercase(), system);
+        assert!(host.starts_with("deskcross-"));
+        assert!(host.ends_with(".local."));
+    }
+
+    #[test]
+    fn txt_addrs_join_physical_ipv4() {
+        let txt = txt_addrs_value();
+        let ips = advertise_ips();
+        assert!(!txt.is_empty());
+        for ip in ips {
+            assert!(txt.split(',').any(|item| item == ip.to_string()));
+        }
+        assert!(!txt.contains("10.200.0.1"));
+        assert!(!txt.contains("192.168.122.1"));
+    }
+
+    #[test]
+    fn connect_targets_keep_literal_lan_ip() {
+        let targets = connect_targets("192.168.10.1:24801");
+        assert_eq!(targets, vec!["192.168.10.1:24801".to_string()]);
+    }
+
+    #[test]
     fn browse_sees_advertised_lan_ip() {
-        let _server = Discovery::start("deskcross-browse-test", 24819).unwrap();
+        let _server = Discovery::start("deskcross-browse-test", "browsetestid01", 24819).unwrap();
         let browser = Discovery::browse().unwrap();
         let mut found = None;
         for _ in 0..25 {
@@ -254,6 +347,24 @@ mod tests {
             "discovered {} not in {:?}",
             item.addr,
             ips
+        );
+        let daemon = mdns_sd::ServiceDaemon::new().unwrap();
+        let recv = daemon.browse(SERVICE_TYPE).unwrap();
+        let mut host = String::new();
+        for _ in 0..25 {
+            if let Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) =
+                recv.recv_timeout(std::time::Duration::from_millis(200))
+            {
+                if info.get_fullname().contains("deskcross-browse-test") {
+                    host = info.get_hostname().to_string();
+                    break;
+                }
+            }
+        }
+        let _ = daemon.shutdown();
+        assert!(
+            host.starts_with("deskcross-"),
+            "service host {host} still uses the system hostname"
         );
     }
 }

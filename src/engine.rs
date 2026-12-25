@@ -283,14 +283,18 @@ async fn run_server(
 ) -> anyhow::Result<RunEnd> {
     let port = shared.config.lock().port;
     let instance = shared.config.lock().name.clone();
+    let local_id = shared.config.lock().id.clone();
     let mut discovery = if shared.config.lock().discoverable {
-        crate::discovery::Discovery::start(&instance, port).ok()
+        crate::discovery::Discovery::start(&instance, &local_id, port).ok()
     } else {
         None
     };
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
-        .with_context(|| format!("cannot listen on port {port}"))?;
+    let listener = match TcpListener::bind(("::", port)).await {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind(("0.0.0.0", port))
+            .await
+            .with_context(|| format!("cannot listen on port {port}"))?,
+    };
     let acceptor = shared.identity.acceptor()?;
     let (input_tx, mut input_rx) = mpsc::unbounded_channel();
     // 调用 src/platform/mod.rs 的 start_capture / prepare；prepare 失败时只是无法把本机光标移回原处
@@ -304,7 +308,6 @@ async fn run_server(
     let mut held = HashSet::new();
     let mut buttons = HashSet::new();
     let mut last_clip = String::new();
-    let local_id = shared.config.lock().id.clone();
     let mut tick = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
     {
         let mut cfg = shared.config.lock();
@@ -428,7 +431,7 @@ async fn run_server(
             _ = tick.tick() => {
                 let want = shared.config.lock().discoverable;
                 if want && discovery.is_none() {
-                    discovery = crate::discovery::Discovery::start(&instance, port).ok();
+                    discovery = crate::discovery::Discovery::start(&instance, &local_id, port).ok();
                 } else if !want {
                     discovery = None;
                 }
@@ -700,8 +703,26 @@ async fn run_client(
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
 ) -> anyhow::Result<RunEnd> {
     let connector: TlsConnector = Identity::connector()?;
-    // 调用本文件的 connect_with_retry：切换主机时对方可能还没开始监听
-    let tcp = connect_with_retry(&addr, &mut stop).await?;
+    // 调用 src/discovery.rs 的 connect_targets：主机名可能解析到错误网卡，逐个尝试
+    let targets = crate::discovery::connect_targets(&addr);
+    let mut tcp = None;
+    let mut last_err = None;
+    for target in &targets {
+        // 调用本文件的 connect_with_retry：切换主机时对方可能还没开始监听
+        match connect_with_retry(target, &mut stop).await {
+            Ok(stream) => {
+                tcp = Some((stream, target.clone()));
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let (tcp, addr) = match tcp {
+        Some(pair) => pair,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("cannot connect to {addr}")));
+        }
+    };
     tcp.set_nodelay(true)?;
     let server_name = rustls::pki_types::ServerName::try_from("deskcross.local")?.to_owned();
     let tls = connector.connect(server_name, tcp).await?;
