@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn format_ipv6_socket_addr() {
         let ip: IpAddr = "240f:c0ff::1".parse().unwrap();
-        assert_eq!(format_host_port(ip, 24801), "[240f:c0ff::1]:24801");
+        assert_eq!(format_host_port(ip, 3333), "[240f:c0ff::1]:3333");
     }
 
     #[test]
@@ -362,24 +362,24 @@ mod tests {
 
     #[test]
     fn connect_targets_keep_literal_lan_ip() {
-        let targets = connect_targets("192.168.10.1:24801");
-        assert_eq!(targets, vec!["192.168.10.1:24801".to_string()]);
+        let targets = connect_targets("192.168.10.1:3333");
+        assert_eq!(targets, vec!["192.168.10.1:3333".to_string()]);
     }
 
     #[test]
     fn local_targets_include_loopback_and_own_lan_ips() {
-        assert!(is_local_target("127.0.0.1:24801"));
+        assert!(is_local_target("127.0.0.1:3333"));
         assert!(is_local_target("127.0.0.1"));
-        assert!(is_local_target("localhost:24801"));
-        assert!(is_local_target("[::1]:24801"));
+        assert!(is_local_target("localhost:3333"));
+        assert!(is_local_target("[::1]:3333"));
         for ip in advertise_ips() {
             assert!(
-                is_local_target(&format!("{ip}:24801")),
+                is_local_target(&format!("{ip}:3333")),
                 "{ip} should be treated as this computer"
             );
         }
-        assert!(!is_local_target("203.0.113.20:24801"));
-        assert!(!is_local_target("8.8.8.8:24801"));
+        assert!(!is_local_target("203.0.113.20:3333"));
+        assert!(!is_local_target("8.8.8.8:3333"));
     }
 
     #[test]

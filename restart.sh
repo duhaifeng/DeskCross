@@ -38,7 +38,8 @@ stop_running() {
   if ! command -v pgrep >/dev/null 2>&1; then
     return 0
   fi
-  pids=$(pgrep -f "$root/target/(debug|release)/deskcross( |$)" || true)
+  # 同时匹配 ./target/debug/deskcross 和完整路径，避免旧进程占着端口
+  pids=$(pgrep -f "target/(debug|release)/deskcross" || true)
   if [ -z "$pids" ]; then
     return 0
   fi
@@ -46,7 +47,7 @@ stop_running() {
   # shellcheck disable=SC2086
   kill $pids 2>/dev/null || true
   sleep 0.4
-  pids=$(pgrep -f "$root/target/(debug|release)/deskcross( |$)" || true)
+  pids=$(pgrep -f "target/(debug|release)/deskcross" || true)
   if [ -n "$pids" ]; then
     # shellcheck disable=SC2086
     kill -9 $pids 2>/dev/null || true

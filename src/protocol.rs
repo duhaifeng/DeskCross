@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// 3：支持切换 primary，并同步屏幕布局。
 pub const PROTOCOL_VERSION: u16 = 3;
-pub const DEFAULT_PORT: u16 = 24801;
+pub const DEFAULT_PORT: u16 = 3333;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const HEARTBEAT_MS: u64 = 2000;
@@ -132,9 +132,9 @@ mod tests {
         assert!(matches!(decoded, Message::SetPrimary { id } if id == "mac"));
 
         let follow = Message::FollowPrimary {
-            addr: "192.168.1.8:24801".into(),
+            addr: "192.168.1.8:3333".into(),
         };
         let decoded = decode_payload(&bincode::serialize(&follow).unwrap()).unwrap();
-        assert!(matches!(decoded, Message::FollowPrimary { addr } if addr == "192.168.1.8:24801"));
+        assert!(matches!(decoded, Message::FollowPrimary { addr } if addr == "192.168.1.8:3333"));
     }
 }

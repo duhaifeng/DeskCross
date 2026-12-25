@@ -699,7 +699,7 @@ impl DeskCross {
                             .padding(10)
                             .style(style::field),
                         text(i18n::t(lang, Key::Port)).size(12).color(style::MUTED),
-                        text_input("24801", &self.port_input)
+                        text_input("3333", &self.port_input)
                             .on_input(Message::PortChanged)
                             .size(14)
                             .padding(10)

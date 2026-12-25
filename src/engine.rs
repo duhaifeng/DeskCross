@@ -136,6 +136,13 @@ pub fn start_client(config: Config, addr: String) -> anyhow::Result<EngineHandle
 }
 
 fn start(config: Config, role: Role, server_addr: Option<String>) -> anyhow::Result<EngineHandle> {
+    if role == Role::Server {
+        let port = config.port;
+        // 先探测端口，避免界面显示已启动、实际却没在听
+        std::net::TcpListener::bind(("::", port))
+            .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", port)))
+            .with_context(|| format!("cannot listen on port {port}"))?;
+    }
     let identity = Identity::load_or_create()?;
     let local_id = config.id.clone();
     let (status_tx, status_rx) = watch::channel(EngineStatus {
