@@ -75,6 +75,9 @@ impl DeskCross {
             primary_at: 0,
             canvas_pan_x: 0.0,
             canvas_pan_y: 0.0,
+            removed: Vec::new(),
+            layout_at: 0,
+            layout_writer: String::new(),
         });
         config.ensure_local_screen();
         // 调用 src/config.rs 的 ensure_primary：画布上还在的 primary 继续沿用
@@ -254,14 +257,12 @@ impl DeskCross {
                 if let Some(engine) = &self.engine {
                     engine.remove_computer(id.clone());
                 }
-                self.config.layout.remove_screen(&id);
-                self.config.trusted.retain(|peer| peer.id != id);
+                // 调用 src/config.rs 的 forget_computer：记下删除，避免主机旧布局加回来
+                self.config.forget_computer(&id);
                 if self.selected.as_deref() == Some(id.as_str()) {
                     self.selected = None;
                 }
                 let removed_primary = self.config.primary_id == id;
-                // 调用 src/config.rs 的 ensure_primary：删掉的若是 primary，改回本机
-                self.config.ensure_primary();
                 self.persist();
                 if removed_primary {
                     if let Some(engine) = &self.engine {
@@ -305,6 +306,9 @@ impl DeskCross {
                     self.config.trusted = live.trusted;
                     self.config.primary_id = live.primary_id;
                     self.config.primary_at = live.primary_at;
+                    self.config.removed = live.removed;
+                    self.config.layout_at = live.layout_at;
+                    self.config.layout_writer = live.layout_writer;
                     if !self.status.running {
                         self.engine = None;
                     }
@@ -322,11 +326,31 @@ impl DeskCross {
     }
 
     fn persist(&mut self) {
-        // 主机关系由引擎维护，界面的旧副本不能覆盖它
+        // 主机关系和布局版本由引擎维护，界面的旧副本不能覆盖它
+        let mut layout_changed = false;
         if let Some(engine) = &self.engine {
             let live = engine.config.lock();
             self.config.primary_id = live.primary_id.clone();
             self.config.primary_at = live.primary_at;
+            for id in &live.removed {
+                if !self.config.removed.iter().any(|old| old == id) {
+                    self.config.removed.push(id.clone());
+                }
+            }
+            if self.config.layout == live.layout {
+                self.config.layout_at = live.layout_at;
+                self.config.layout_writer = live.layout_writer.clone();
+            } else {
+                layout_changed = true;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                // 调用 src/config.rs 的 bump_layout：本机改布局后提高版本
+                self.config.layout_at = live.layout_at;
+                self.config.layout_writer = live.layout_writer.clone();
+                self.config.bump_layout(now);
+            }
         }
         if let Err(err) = self.config.save() {
             self.error = err.to_string();
@@ -334,6 +358,9 @@ impl DeskCross {
         }
         if let Some(engine) = &self.engine {
             *engine.config.lock() = self.config.clone();
+            if layout_changed {
+                engine.push_layout();
+            }
         }
     }
 

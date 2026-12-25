@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// 5：连接方向与主机身份无关，主机按最后一次设定时间决定。
-pub const PROTOCOL_VERSION: u16 = 5;
+/// 7：布局带版本双向同步，从机修改也会写回主机。
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const DEFAULT_PORT: u16 = 3333;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -93,9 +93,19 @@ pub enum Message {
     },
     LayoutSync {
         layout: crate::layout::Layout,
+        /// 布局版本时间，后写的覆盖先写的。
+        #[serde(default)]
+        at: u64,
+        /// 写出该版本的电脑。
+        #[serde(default)]
+        writer: String,
     },
     /// 对方在界面里移除了本机，不要再自动重连。
     Removed,
+    /// 某台电脑已从布局删除，其他机器也要拿掉。
+    DropComputer {
+        id: String,
+    },
 }
 
 pub fn encode_frame(msg: &Message) -> anyhow::Result<Vec<u8>> {
@@ -126,5 +136,23 @@ mod tests {
         };
         let decoded = decode_payload(&bincode::serialize(&msg).unwrap()).unwrap();
         assert!(matches!(decoded, Message::Primary { id, at: 7, addr } if id == "mac" && addr == "192.168.1.8:3333"));
+    }
+
+    #[test]
+    fn drop_computer_roundtrip() {
+        let msg = Message::DropComputer { id: "mac-sim".into() };
+        let decoded = decode_payload(&bincode::serialize(&msg).unwrap()).unwrap();
+        assert!(matches!(decoded, Message::DropComputer { id } if id == "mac-sim"));
+    }
+
+    #[test]
+    fn layout_sync_roundtrip_keeps_revision() {
+        let msg = Message::LayoutSync {
+            layout: crate::layout::Layout::default(),
+            at: 42,
+            writer: "ubuntu".into(),
+        };
+        let decoded = decode_payload(&bincode::serialize(&msg).unwrap()).unwrap();
+        assert!(matches!(decoded, Message::LayoutSync { at: 42, writer, .. } if writer == "ubuntu"));
     }
 }

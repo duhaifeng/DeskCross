@@ -12,7 +12,7 @@ const NEAR_GAP: i32 = 28;
 const MIN_OVERLAP: i32 = 16;
 const SNAP: i32 = 28;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Screen {
     pub id: String,
     pub name: String,
@@ -31,14 +31,14 @@ pub struct Screen {
     pub y: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Link {
     pub from: String,
     pub edge: Edge,
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     pub screens: Vec<Screen>,
     pub links: Vec<Link>,

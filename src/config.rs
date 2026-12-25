@@ -53,6 +53,15 @@ pub struct Config {
     pub canvas_pan_x: f32,
     #[serde(default)]
     pub canvas_pan_y: f32,
+    /// 已从画布移除、但主机布局还没同步掉的电脑。
+    #[serde(default)]
+    pub removed: Vec<String>,
+    /// 布局版本时间；更大的版本覆盖更小的版本。
+    #[serde(default)]
+    pub layout_at: u64,
+    /// 最后一次改布局的电脑 id，时间相同再按 id 定序。
+    #[serde(default)]
+    pub layout_writer: String,
 }
 
 fn default_true() -> bool {
@@ -91,6 +100,9 @@ impl Config {
             primary_at: 0,
             canvas_pan_x: 0.0,
             canvas_pan_y: 0.0,
+            removed: Vec::new(),
+            layout_at: 0,
+            layout_writer: String::new(),
         };
         cfg.primary_id = cfg.id.clone();
         cfg.ensure_local_screen();
@@ -164,6 +176,48 @@ impl Config {
         true
     }
 
+    /// 从画布拿掉这台电脑，并记住这次删除，避免主机旧布局把它加回来。
+    pub fn forget_computer(&mut self, id: &str) {
+        if id == self.id {
+            return;
+        }
+        // 调用 src/layout.rs 的 remove_screen
+        self.layout.remove_screen(id);
+        self.trusted.retain(|peer| peer.id != id);
+        if !self.removed.iter().any(|old| old == id) {
+            self.removed.push(id.to_string());
+        }
+        // 调用本文件的 ensure_primary：删掉的若是 primary，改回本机
+        self.ensure_primary();
+    }
+
+    /// 采用主机布局，但丢掉本机已经删除、主机尚未确认去掉的电脑。
+    pub fn apply_primary_layout(&mut self, mut layout: Layout) {
+        self.removed.retain(|id| layout.screens.iter().any(|screen| screen.id == *id));
+        layout.screens.retain(|screen| !self.removed.iter().any(|id| id == &screen.id));
+        self.layout = layout;
+        // 调用本文件的 ensure_local_screen
+        self.ensure_local_screen();
+    }
+
+    /// 本机改过布局后抬高版本，之后同步以这次修改为准。
+    pub fn bump_layout(&mut self, now: u64) {
+        self.layout_at = now.max(self.layout_at + 1);
+        self.layout_writer = self.id.clone();
+    }
+
+    /// 只接受更新的布局。返回是否发生了覆盖。
+    pub fn adopt_layout(&mut self, layout: Layout, at: u64, writer: &str) -> bool {
+        if (at, writer) <= (self.layout_at, self.layout_writer.as_str()) {
+            return false;
+        }
+        // 调用本文件的 apply_primary_layout
+        self.apply_primary_layout(layout);
+        self.layout_at = at;
+        self.layout_writer = writer.to_string();
+        true
+    }
+
     /// primary 仍在画布上就继续沿用；被删掉后才改回本机。
     pub fn ensure_primary(&mut self) {
         let still_on_canvas = self
@@ -200,6 +254,9 @@ mod tests {
             primary_at: 0,
             canvas_pan_x: 0.0,
             canvas_pan_y: 0.0,
+            removed: Vec::new(),
+            layout_at: 0,
+            layout_writer: String::new(),
         };
         cfg.layout.screens.push(Screen {
             id: "local".into(),
@@ -221,6 +278,17 @@ mod tests {
             col: 0,
             row: 0,
             x: 200,
+            y: 0,
+        });
+        cfg.layout.screens.push(Screen {
+            id: "mac-sim".into(),
+            name: "mac-sim".into(),
+            width: 100,
+            height: 100,
+            os: "linux".into(),
+            col: 0,
+            row: 0,
+            x: 0,
             y: 0,
         });
         cfg
@@ -249,5 +317,83 @@ mod tests {
         let mut cfg = sample("gone");
         cfg.ensure_primary();
         assert_eq!(cfg.primary_id, "local");
+    }
+
+    #[test]
+    fn primary_layout_does_not_restore_removed_computer() {
+        let mut cfg = sample("mac");
+        cfg.forget_computer("mac-sim");
+        let mut stale = cfg.layout.clone();
+        stale.screens.push(Screen {
+            id: "mac-sim".into(),
+            name: "mac-sim".into(),
+            width: 100,
+            height: 100,
+            os: "linux".into(),
+            col: 0,
+            row: 0,
+            x: 0,
+            y: 0,
+        });
+        cfg.apply_primary_layout(stale);
+        assert!(!cfg.layout.screens.iter().any(|screen| screen.id == "mac-sim"));
+    }
+
+    #[test]
+    fn newer_follower_layout_replaces_local_layout() {
+        let mut cfg = sample("mac");
+        cfg.layout_at = 10;
+        cfg.layout_writer = "mac".into();
+        let mut incoming = cfg.layout.clone();
+        incoming.screens.iter_mut().find(|screen| screen.id == "local").unwrap().x = 40;
+        assert!(cfg.adopt_layout(incoming, 11, "local"));
+        assert_eq!(cfg.layout.screens.iter().find(|screen| screen.id == "local").unwrap().x, 40);
+        assert_eq!((cfg.layout_at, cfg.layout_writer.as_str()), (11, "local"));
+    }
+
+    #[test]
+    fn older_layout_does_not_overwrite_newer_edit() {
+        let mut cfg = sample("mac");
+        cfg.layout_at = 20;
+        cfg.layout_writer = "local".into();
+        cfg.layout.screens.iter_mut().find(|screen| screen.id == "local").unwrap().x = 80;
+        let mut stale = cfg.layout.clone();
+        stale.screens.iter_mut().find(|screen| screen.id == "local").unwrap().x = 0;
+        assert!(!cfg.adopt_layout(stale, 19, "mac"));
+        assert_eq!(cfg.layout.screens.iter().find(|screen| screen.id == "local").unwrap().x, 80);
+    }
+
+    #[test]
+    fn equal_layout_time_prefers_larger_writer_id() {
+        let mut cfg = sample("mac");
+        cfg.layout_at = 30;
+        cfg.layout_writer = "aaa".into();
+        let mut incoming = cfg.layout.clone();
+        incoming.screens.iter_mut().find(|screen| screen.id == "mac").unwrap().y = 12;
+        assert!(cfg.adopt_layout(incoming, 30, "zzz"));
+        assert_eq!(cfg.layout.screens.iter().find(|screen| screen.id == "mac").unwrap().y, 12);
+        assert_eq!(cfg.layout_writer, "zzz");
+    }
+
+    #[test]
+    fn primary_layout_can_add_computer_after_primary_dropped_it() {
+        let mut cfg = sample("mac");
+        cfg.forget_computer("mac-sim");
+        let without = cfg.layout.clone();
+        cfg.apply_primary_layout(without);
+        let mut added = cfg.layout.clone();
+        added.screens.push(Screen {
+            id: "mac-sim".into(),
+            name: "mac-sim".into(),
+            width: 100,
+            height: 100,
+            os: "linux".into(),
+            col: 0,
+            row: 0,
+            x: 0,
+            y: 0,
+        });
+        cfg.apply_primary_layout(added);
+        assert!(cfg.layout.screens.iter().any(|screen| screen.id == "mac-sim"));
     }
 }

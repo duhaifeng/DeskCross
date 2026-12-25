@@ -45,6 +45,7 @@ pub enum EngineCmd {
     Connect(String),
     SetPrimary(String),
     RemoveComputer(String),
+    PushLayout,
 }
 
 pub struct EngineHandle {
@@ -69,6 +70,10 @@ impl EngineHandle {
 
     pub fn remove_computer(&self, id: String) {
         let _ = self.cmd.send(EngineCmd::RemoveComputer(id));
+    }
+
+    pub fn push_layout(&self) {
+        let _ = self.cmd.send(EngineCmd::PushLayout);
     }
 }
 
@@ -236,6 +241,21 @@ fn primary_msg(shared: &Shared) -> Message {
     Message::Primary { id, at: cfg.primary_at, addr }
 }
 
+/// 当前布局及其版本，发给其他电脑做双向同步。
+fn layout_msg(shared: &Shared) -> Message {
+    let cfg = shared.config.lock();
+    let writer = if cfg.layout_writer.is_empty() {
+        cfg.id.clone()
+    } else {
+        cfg.layout_writer.clone()
+    };
+    Message::LayoutSync {
+        layout: cfg.layout.clone(),
+        at: cfg.layout_at,
+        writer,
+    }
+}
+
 async fn run(
     shared: Arc<Shared>,
     mut stop: watch::Receiver<bool>,
@@ -303,11 +323,32 @@ async fn run(
                     Some(EngineCmd::RemoveComputer(id)) => {
                         if id != local_id {
                             send_to(&shared.peers, &id, Message::Removed);
+                            // 其他在线电脑也要从布局里拿掉，否则主机下次同步会加回来
+                            for (peer_id, peer) in shared.peers.lock().iter() {
+                                if peer_id != &id {
+                                    let _ = peer.tx.send(Message::DropComputer { id: id.clone() });
+                                }
+                            }
                             shared.peers.lock().remove(&id);
                             let mut cfg = shared.config.lock();
-                            cfg.layout.remove_screen(&id);
-                            cfg.trusted.retain(|peer| peer.id != id);
+                            // 调用 src/config.rs 的 forget_computer
+                            cfg.forget_computer(&id);
+                            // 调用 src/config.rs 的 bump_layout
+                            cfg.bump_layout(now_ms());
                             let _ = cfg.save();
+                            drop(cfg);
+                            // 调用本文件的 layout_msg：把删除后的布局同步给剩下的电脑
+                            let msg = layout_msg(&shared);
+                            for peer in shared.peers.lock().values() {
+                                let _ = peer.tx.send(msg.clone());
+                            }
+                        }
+                    }
+                    Some(EngineCmd::PushLayout) => {
+                        // 调用本文件的 layout_msg：界面改完布局后立刻发给所有在线电脑
+                        let msg = layout_msg(&shared);
+                        for peer in shared.peers.lock().values() {
+                            let _ = peer.tx.send(msg.clone());
                         }
                     }
                     None => return Ok(()),
@@ -426,11 +467,10 @@ async fn run(
                 } else if !want {
                     discovery = None;
                 }
-                if capture.is_some() {
-                    let layout = shared.config.lock().layout.clone();
-                    for peer in shared.peers.lock().values() {
-                        let _ = peer.tx.send(Message::LayoutSync { layout: layout.clone() });
-                    }
+                // 主机和从机都广播当前布局，漏掉的修改会在下一次心跳补齐
+                let msg = layout_msg(&shared);
+                for peer in shared.peers.lock().values() {
+                    let _ = peer.tx.send(msg.clone());
                 }
                 if shared.config.lock().clipboard {
                     if let Ok(Some(text)) = clipboard::read_text() {
@@ -551,10 +591,12 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, outbound: bool) -> any
     let peer_ip = addr.ip().to_canonical();
     {
         let mut cfg = shared.config.lock();
+        cfg.removed.retain(|old| old != &peer.id);
         cfg.trust(peer.id.clone(), peer.name.clone(), peer.fingerprint.clone());
         cfg.remember_peer_addr(&peer.id, peer_ip.to_string(), peer_port);
         // 调用 src/config.rs 的 ensure_local_screen
         cfg.ensure_local_screen();
+        let known = cfg.layout.screens.iter().any(|screen| screen.id == peer.id);
         cfg.layout.upsert_screen(Screen {
             id: peer.id.clone(),
             name: peer.name.clone(),
@@ -566,6 +608,10 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, outbound: bool) -> any
             x: 0,
             y: 0,
         });
+        if !known {
+            // 调用 src/config.rs 的 bump_layout：新电脑进入画布也算一次布局修改
+            cfg.bump_layout(now_ms());
+        }
         // 双方都没手动设过主机时，以被连接的一方为准
         if !outbound && cfg.primary_at == 0 {
             cfg.primary_at = 1;
@@ -576,6 +622,8 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, outbound: bool) -> any
     let (tx, mut rx) = mpsc::unbounded_channel();
     // 调用本文件的 primary_msg：连上后互报主机，后设定者生效
     let _ = tx.send(primary_msg(&shared));
+    // 调用本文件的 layout_msg：连上后立刻交换布局
+    let _ = tx.send(layout_msg(&shared));
     {
         let dialer = (if outbound { local_id } else { peer.id.clone() }, dialer_port);
         let mut peers = shared.peers.lock();
@@ -660,17 +708,53 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, outbound: bool) -> any
                         let _ = shared.primary_tx.send((id, at, addr));
                         Ok(())
                     }
-                    Message::LayoutSync { layout } if from_primary => {
-                        let mut cfg = shared.config.lock();
-                        cfg.layout = layout;
-                        cfg.ensure_local_screen();
-                        let _ = cfg.save();
+                    Message::LayoutSync { layout, at, writer } => {
+                        let accepted = {
+                            let mut cfg = shared.config.lock();
+                            // 调用 src/config.rs 的 adopt_layout：只接受更新的布局版本
+                            let accepted = cfg.adopt_layout(layout, at, &writer);
+                            if accepted {
+                                let _ = cfg.save();
+                            }
+                            accepted
+                        };
+                        if accepted {
+                            // 调用本文件的 layout_msg：转给其他电脑，主机和从机保持同一份布局
+                            let msg = layout_msg(&shared);
+                            for (peer_id, link) in shared.peers.lock().iter() {
+                                if peer_id != &peer.id {
+                                    let _ = link.tx.send(msg.clone());
+                                }
+                            }
+                        }
                         Ok(())
                     }
                     Message::Removed => {
                         let mut cfg = shared.config.lock();
                         cfg.remember_peer_addr(&peer.id, String::new(), 0);
                         let _ = cfg.save();
+                        Ok(())
+                    }
+                    Message::DropComputer { id } => {
+                        let local_id = shared.config.lock().id.clone();
+                        if id != local_id {
+                            send_to(&shared.peers, &id, Message::Removed);
+                            shared.peers.lock().remove(&id);
+                            let mut cfg = shared.config.lock();
+                            // 调用 src/config.rs 的 forget_computer
+                            cfg.forget_computer(&id);
+                            // 调用 src/config.rs 的 bump_layout
+                            cfg.bump_layout(now_ms());
+                            let _ = cfg.save();
+                            drop(cfg);
+                            // 调用本文件的 layout_msg
+                            let msg = layout_msg(&shared);
+                            for (peer_id, link) in shared.peers.lock().iter() {
+                                if peer_id != &peer.id {
+                                    let _ = link.tx.send(msg.clone());
+                                }
+                            }
+                        }
                         Ok(())
                     }
                     _ => Ok(()),
