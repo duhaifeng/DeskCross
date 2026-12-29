@@ -1,15 +1,17 @@
 use crate::config::{Config, TrustedPeer};
 use crate::discovery::{Discovered, Discovery};
-use crate::engine::{start, EngineHandle, EngineStatus};
+use crate::engine::{start, EngineHandle, EngineStatus, Status};
 use crate::i18n::{self, Key, Lang, LanguagePref};
 use crate::layout_canvas::{LayoutCanvas, Tile};
 use crate::platform;
 use crate::style::{self, CenterIcon, Icon};
 use iced::widget::{
     button, canvas, column, container, mouse_area, opaque, pick_list, pin, row, scrollable, stack,
-    text, text_input, toggler, Space,
+    svg, text, text_input, toggler, Space,
 };
 use iced::{Alignment, Border, Color, Element, Length, Subscription, Task};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -20,6 +22,9 @@ pub enum Page {
 }
 
 pub struct DeskCross {
+    /// 与引擎共用的配置，修改一律走 edit
+    shared: Arc<Mutex<Config>>,
+    /// 供界面绘制的快照，每次 Tick 或 edit 后刷新
     config: Config,
     server_addr: String,
     name_input: String,
@@ -62,27 +67,21 @@ pub enum Message {
 
 impl DeskCross {
     pub fn boot() -> (Self, Task<Message>) {
-        let mut config = Config::load_or_create().unwrap_or_else(|_| Config {
-            id: "local".into(),
-            name: "DeskCross".into(),
-            port: crate::protocol::DEFAULT_PORT,
-            clipboard: true,
-            discoverable: true,
-            layout: Default::default(),
-            trusted: Vec::new(),
-            language: LanguagePref::System,
-            primary_id: "local".into(),
-            primary_at: 0,
-            canvas_pan_x: 0.0,
-            canvas_pan_y: 0.0,
-            removed: Vec::new(),
-            layout_at: 0,
-            layout_writer: String::new(),
-            last_server_addr: String::new(),
+        let mut error = String::new();
+        let config = Config::load_or_create().unwrap_or_else(|err| {
+            tracing::warn!("cannot read config: {err:#}");
+            // 调用 src/config.rs 的 backup_and_create：保留读不出来的原文件
+            match Config::backup_and_create() {
+                Ok(config) => {
+                    error = i18n::t(config.language.resolve(), Key::ConfigReset).into();
+                    config
+                }
+                Err(err) => {
+                    error = format!("{err:#}");
+                    Config::new(uuid::Uuid::new_v4().to_string(), "DeskCross".into())
+                }
+            }
         });
-        config.ensure_local_screen();
-        // 调用 src/config.rs 的 ensure_primary：画布上还在的 primary 继续沿用
-        config.ensure_primary();
         let name_input = config.name.clone();
         let port_input = config.port.to_string();
         let server_addr = if config.last_server_addr.is_empty() {
@@ -92,13 +91,14 @@ impl DeskCross {
         };
         (
             Self {
+                shared: Arc::new(Mutex::new(config.clone())),
                 config,
                 server_addr,
                 name_input,
                 port_input,
                 engine: None,
                 status: EngineStatus::default(),
-                error: String::new(),
+                error,
                 page: Page::Layout,
                 selected: None,
                 screen_menu: None,
@@ -116,12 +116,11 @@ impl DeskCross {
                 self.screen_menu = None;
             }
             Message::StartEngine => {
-                self.error.clear();
                 if let Some(engine) = self.engine.take() {
                     engine.stop();
                 }
                 // 调用 src/engine.rs 的 start
-                match start(self.config.clone()) {
+                match start(self.shared.clone()) {
                     Ok(handle) => {
                         self.status = handle.status.borrow().clone();
                         self.engine = Some(handle);
@@ -144,33 +143,26 @@ impl DeskCross {
                         // 调用 src/engine.rs 的 EngineHandle::connect
                         engine.connect(self.server_addr.clone());
                     }
-                    self.config.last_server_addr = self.server_addr.clone();
-                    self.persist();
+                    let addr = self.server_addr.clone();
+                    self.edit(|cfg| cfg.last_server_addr = addr);
                 }
             }
             Message::AddrChanged(v) => self.server_addr = v,
             Message::NameChanged(v) => self.name_input = v,
             Message::PortChanged(v) => self.port_input = v,
-            Message::ClipboardToggled(v) => {
-                self.config.clipboard = v;
-                self.persist();
-            }
-            Message::DiscoverableToggled(v) => {
-                self.config.discoverable = v;
-                self.persist();
-            }
+            Message::ClipboardToggled(v) => self.edit(|cfg| cfg.clipboard = v),
+            Message::DiscoverableToggled(v) => self.edit(|cfg| cfg.discoverable = v),
             Message::SaveGeneral => {
-                let name = self.name_input.trim();
-                if !name.is_empty() {
-                    self.config.name = name.to_string();
-                }
-                if let Ok(port) = self.port_input.trim().parse::<u16>() {
-                    if port > 0 {
-                        self.config.port = port;
+                let name = self.name_input.trim().to_string();
+                let port = self.port_input.trim().parse::<u16>().ok().filter(|port| *port > 0);
+                // 端口变化由引擎在下一次心跳里切换监听
+                self.edit(|cfg| {
+                    if !name.is_empty() {
+                        cfg.name = name;
                     }
-                }
-                self.config.ensure_local_screen();
-                self.persist();
+                    cfg.port = port.unwrap_or(cfg.port);
+                    cfg.ensure_local_screen();
+                });
             }
             Message::ConnectDiscovered(addr, port) => {
                 self.server_addr = match addr.parse() {
@@ -189,26 +181,18 @@ impl DeskCross {
             }
             Message::CloseScreenMenu => self.screen_menu = None,
             Message::MoveScreen { id, x, y } => {
-                let previous = self
-                    .config
-                    .layout
-                    .screens
-                    .iter()
-                    .find(|screen| screen.id == id)
-                    .map(|screen| (screen.x, screen.y));
-                self.config.layout.move_screen(&id, x, y);
-                // 拖动本机屏幕时抵消居中基准的变化，避免整个画面跳动
-                if id == self.config.id {
-                    if let (Some((old_x, old_y)), Some(screen)) = (
-                        previous,
-                        self.config.layout.screens.iter().find(|screen| screen.id == id),
-                    ) {
-                        self.config.canvas_pan_x += (screen.x - old_x) as f32;
-                        self.config.canvas_pan_y += (screen.y - old_y) as f32;
-                    }
-                }
+                self.edit(|cfg| {
+                    let position = |cfg: &Config| {
+                        cfg.layout.screens.iter().find(|s| s.id == cfg.id).map_or((0, 0), |s| (s.x, s.y))
+                    };
+                    let (old_x, old_y) = position(cfg);
+                    cfg.layout.move_screen(&id, x, y);
+                    // 拖动本机屏幕时抵消居中基准的变化，避免整个画面跳动
+                    let (new_x, new_y) = position(cfg);
+                    cfg.canvas_pan_x += (new_x - old_x) as f32;
+                    cfg.canvas_pan_y += (new_y - old_y) as f32;
+                });
                 self.selected = Some(id);
-                self.persist();
             }
             Message::RetryConnection(id) => {
                 self.selected = Some(id.clone());
@@ -217,10 +201,7 @@ impl DeskCross {
                 if id == self.config.id {
                     return Task::none();
                 }
-                let online = self.config.layout.screens.iter().any(|screen| {
-                    screen.id == id && self.status.peers.iter().any(|name| name == &screen.name)
-                });
-                if online {
+                if self.online(&id) {
                     return Task::none();
                 }
                 // 调用 src/config.rs 的 TrustedPeer::socket_addr
@@ -236,11 +217,8 @@ impl DeskCross {
                 self.selected = Some(id.clone());
                 self.screen_menu = None;
                 self.error.clear();
-                let online = self.config.layout.screens.iter().any(|screen| {
-                    screen.id == id && self.status.peers.iter().any(|name| name == &screen.name)
-                });
                 // 本机是主机时只能交给在线的电脑，避免交出去后没人接
-                if self.config.primary_id == self.config.id && id != self.config.id && !online {
+                if self.config.primary_id == self.config.id && id != self.config.id && !self.online(&id) {
                     self.error = i18n::t(self.lang(), Key::NoNearby).into();
                     return Task::none();
                 }
@@ -264,31 +242,23 @@ impl DeskCross {
                 if id == self.config.id {
                     return Task::none();
                 }
-                if let Some(engine) = &self.engine {
-                    engine.remove_computer(id.clone());
-                }
-                // 调用 src/config.rs 的 forget_computer：记下删除，避免主机旧布局加回来
-                self.config.forget_computer(&id);
                 if self.selected.as_deref() == Some(id.as_str()) {
                     self.selected = None;
                 }
-                let removed_primary = self.config.primary_id == id;
-                self.persist();
-                if removed_primary {
-                    if let Some(engine) = &self.engine {
-                        engine.set_primary(self.config.id.clone());
-                    }
+                match &self.engine {
+                    // 调用 src/engine.rs 的 EngineHandle::remove_computer：删除、同步和主机交接都由引擎完成
+                    Some(engine) => engine.remove_computer(id),
+                    // 调用 src/config.rs 的 forget_computer
+                    None => self.edit(|cfg| cfg.forget_computer(&id)),
                 }
             }
-            Message::LanguageChanged(pref) => {
-                self.config.language = pref;
-                self.persist();
-            }
+            Message::LanguageChanged(pref) => self.edit(|cfg| cfg.language = pref),
             Message::SetCanvasPan { x, y, save } => {
+                // 拖动过程中只更新快照，松手才写入配置
                 self.config.canvas_pan_x = x;
                 self.config.canvas_pan_y = y;
                 if save {
-                    self.persist();
+                    self.edit(|cfg| (cfg.canvas_pan_x, cfg.canvas_pan_y) = (x, y));
                 }
             }
             Message::CenterScreens => {
@@ -304,25 +274,16 @@ impl DeskCross {
                     .collect();
                 // 调用 src/layout_canvas.rs 的 pan_to_center_tiles：按全部屏幕外框计算平移
                 let pan = crate::layout_canvas::pan_to_center_tiles(&tiles);
-                self.config.canvas_pan_x = pan.x;
-                self.config.canvas_pan_y = pan.y;
-                self.persist();
+                self.edit(|cfg| (cfg.canvas_pan_x, cfg.canvas_pan_y) = (pan.x, pan.y));
             }
             Message::Tick => {
                 if let Some(engine) = &self.engine {
                     self.status = engine.status.borrow().clone();
-                    let live = engine.config.lock().clone();
-                    self.config.layout = live.layout;
-                    self.config.trusted = live.trusted;
-                    self.config.primary_id = live.primary_id;
-                    self.config.primary_at = live.primary_at;
-                    self.config.removed = live.removed;
-                    self.config.layout_at = live.layout_at;
-                    self.config.layout_writer = live.layout_writer;
                     if !self.status.running {
                         self.engine = None;
                     }
                 }
+                self.config = self.shared.lock().clone();
                 if let Some(browser) = &self.browser {
                     self.discovered = browser.snapshot();
                 }
@@ -335,42 +296,28 @@ impl DeskCross {
         self.config.language.resolve()
     }
 
-    fn persist(&mut self) {
-        // 主机关系和布局版本由引擎维护，界面的旧副本不能覆盖它
-        let mut layout_changed = false;
-        if let Some(engine) = &self.engine {
-            let live = engine.config.lock();
-            self.config.primary_id = live.primary_id.clone();
-            self.config.primary_at = live.primary_at;
-            for id in &live.removed {
-                if !self.config.removed.iter().any(|old| old == id) {
-                    self.config.removed.push(id.clone());
-                }
-            }
-            if self.config.layout == live.layout {
-                self.config.layout_at = live.layout_at;
-                self.config.layout_writer = live.layout_writer.clone();
-            } else {
-                layout_changed = true;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                // 调用 src/config.rs 的 bump_layout：本机改布局后提高版本
-                self.config.layout_at = live.layout_at;
-                self.config.layout_writer = live.layout_writer.clone();
-                self.config.bump_layout(now);
-            }
+    fn online(&self, id: &str) -> bool {
+        self.status.peers.iter().any(|(peer_id, _)| peer_id == id)
+    }
+
+    /// 在锁内修改共用配置并保存。引擎也在改同一份，不能拿快照整体写回去。
+    fn edit(&mut self, change: impl FnOnce(&mut Config)) {
+        let mut cfg = self.shared.lock();
+        let before = cfg.layout.clone();
+        change(&mut cfg);
+        let layout_changed = cfg.layout != before;
+        if layout_changed {
+            // 调用 src/config.rs 的 bump_layout：本机改布局后提高版本
+            cfg.bump_layout();
         }
-        if let Err(err) = self.config.save() {
+        let saved = cfg.save();
+        self.config = cfg.clone();
+        drop(cfg);
+        if let Err(err) = saved {
             self.error = err.to_string();
-            return;
         }
-        if let Some(engine) = &self.engine {
-            *engine.config.lock() = self.config.clone();
-            if layout_changed {
-                engine.push_layout();
-            }
+        if let Some(engine) = self.engine.as_ref().filter(|_| layout_changed) {
+            engine.push_layout();
         }
     }
 
@@ -395,9 +342,11 @@ impl DeskCross {
     fn sidebar(&self) -> Element<'_, Message> {
         let lang = self.lang();
         let brand = row![
-            canvas(Icon { page: None, color: Color::WHITE })
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0)),
+            svg(svg::Handle::from_memory(
+                include_bytes!("../assets/deskcross.svg").as_slice(),
+            ))
+            .width(Length::Fixed(40.0))
+            .height(Length::Fixed(40.0)),
             column![
                 text("DeskCross").size(19).font(style::BOLD),
                 text(i18n::t(lang, Key::Tagline)).size(11).color(style::MUTED),
@@ -417,7 +366,7 @@ impl DeskCross {
 
         let dot_color = if self.status.running {
             style::SUCCESS
-        } else if self.status.message.starts_with("status.stopped_err:") {
+        } else if matches!(self.status.message, Status::Failed(_)) {
             style::DANGER
         } else {
             style::MUTED
@@ -456,24 +405,14 @@ impl DeskCross {
 
     fn layout_page(&self) -> Element<'_, Message> {
         let lang = self.lang();
-        let primary_id = if self.status.primary_id.is_empty() {
-            if self.config.primary_id.is_empty() {
-                self.config.id.as_str()
-            } else {
-                self.config.primary_id.as_str()
-            }
-        } else {
-            self.status.primary_id.as_str()
-        };
         let tiles: Vec<Tile> = self
             .config
             .layout
             .screens
             .iter()
             .map(|screen| {
-                let online = screen.id == self.config.id
-                    || self.status.peers.iter().any(|name| name == &screen.name);
-                Tile::from_screen(screen, &self.config.id, online, screen.id == primary_id)
+                let online = screen.id == self.config.id || self.online(&screen.id);
+                Tile::from_screen(screen, &self.config.id, online, screen.id == self.config.primary_id)
             })
             .collect();
         let selected = self
@@ -606,7 +545,7 @@ impl DeskCross {
         let peers = if self.status.peers.is_empty() {
             i18n::t(lang, Key::NoPeers).to_string()
         } else {
-            self.status.peers.join(", ")
+            self.status.peers.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")
         };
         let mut found = column![text(i18n::t(lang, Key::Nearby)).size(13).color(style::MUTED)].spacing(8);
         if self.discovered.is_empty() {
@@ -848,7 +787,7 @@ fn nav_item(label: &'static str, page: Page, current: Page) -> Element<'static, 
     let color = if selected { style::ACCENT_TEXT } else { style::MUTED };
     button(
         row![
-            canvas(Icon { page: Some(page), color })
+            canvas(Icon { page, color })
                 .width(Length::Fixed(18.0))
                 .height(Length::Fixed(18.0)),
             text(label)
@@ -921,6 +860,25 @@ fn short_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggling_a_setting_keeps_what_the_engine_just_changed() {
+        let (mut app, _) = DeskCross::boot();
+        // 引擎刚加入一台电脑，界面快照还没刷新
+        {
+            let mut live = app.shared.lock();
+            let screen = crate::layout::Screen { id: "new".into(), ..Default::default() };
+            live.layout.upsert_screen(screen);
+            live.trust("new".into(), "new".into(), String::new());
+            (live.layout_at, live.layout_writer) = (42, "new".into());
+        }
+        let _ = app.update(Message::ClipboardToggled(false));
+        let live = app.shared.lock();
+        assert!(!live.clipboard);
+        assert!(live.layout.screens.iter().any(|screen| screen.id == "new"));
+        assert!(live.trusted.iter().any(|peer| peer.id == "new"));
+        assert_eq!((live.layout_at, live.layout_writer.as_str()), (42, "new"));
+    }
 
     #[test]
     fn computer_menu_always_offers_make_primary() {

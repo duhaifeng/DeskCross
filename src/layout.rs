@@ -1,4 +1,3 @@
-use crate::protocol::Edge;
 use serde::{Deserialize, Serialize};
 
 /// 布局画布上每块屏幕的尺寸，与界面绘制保持一致。
@@ -12,7 +11,15 @@ const NEAR_GAP: i32 = 28;
 const MIN_OVERLAP: i32 = 16;
 const SNAP: i32 = 28;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Screen {
     pub id: String,
     pub name: String,
@@ -32,16 +39,8 @@ pub struct Screen {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Link {
-    pub from: String,
-    pub edge: Edge,
-    pub to: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     pub screens: Vec<Screen>,
-    pub links: Vec<Link>,
     /// 为 true 时屏幕使用自由坐标；旧配置没有这个字段。
     #[serde(default)]
     pub free: bool,
@@ -51,7 +50,6 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             screens: Vec::new(),
-            links: Vec::new(),
             free: true,
         }
     }
@@ -69,7 +67,6 @@ impl Layout {
             screen.y = screen.row * stride_y;
         }
         self.free = true;
-        self.rebuild_links();
     }
 
     /// 鼠标从 `from` 的某条边离开时，按离开位置找到贴着的屏幕，并换算进入坐标。
@@ -160,14 +157,13 @@ impl Layout {
             }
         } else {
             let mut screen = screen;
-            if self.overlaps_any(&screen, None) {
+            if self.overlaps_any(screen.x, screen.y) {
                 let (x, y) = self.next_free_spot();
                 screen.x = x;
                 screen.y = y;
             }
             self.screens.push(screen);
         }
-        self.rebuild_links();
     }
 
     pub fn move_screen(&mut self, id: &str, x: i32, y: i32) {
@@ -179,33 +175,10 @@ impl Layout {
         };
         screen.x = x;
         screen.y = y;
-        self.rebuild_links();
     }
 
     pub fn remove_screen(&mut self, id: &str) {
         self.screens.retain(|screen| screen.id != id);
-        self.rebuild_links();
-    }
-
-    pub fn rebuild_links(&mut self) {
-        self.links.clear();
-        let screens = self.screens.clone();
-        for a in &screens {
-            for b in &screens {
-                if a.id == b.id {
-                    continue;
-                }
-                for edge in [Edge::Right, Edge::Left, Edge::Up, Edge::Down] {
-                    if touches(a, b, edge) {
-                        self.links.push(Link {
-                            from: a.id.clone(),
-                            edge,
-                            to: b.id.clone(),
-                        });
-                    }
-                }
-            }
-        }
     }
 
     /// 靠近其他屏幕的边时吸过去，另一轴保持用户放下的位置，因此可以错位摆放。
@@ -299,12 +272,10 @@ impl Layout {
         (x, y)
     }
 
-    fn overlaps_any(&self, screen: &Screen, skip: Option<&str>) -> bool {
+    fn overlaps_any(&self, x: i32, y: i32) -> bool {
         self.screens.iter().any(|other| {
-            skip != Some(other.id.as_str())
-                && other.id != screen.id
-                && range_overlap(screen.x, screen.x + TILE_W, other.x, other.x + TILE_W) > 0
-                && range_overlap(screen.y, screen.y + TILE_H, other.y, other.y + TILE_H) > 0
+            range_overlap(x, x + TILE_W, other.x, other.x + TILE_W) > 0
+                && range_overlap(y, y + TILE_H, other.y, other.y + TILE_H) > 0
         })
     }
 
@@ -317,18 +288,7 @@ impl Layout {
             .max()
             .unwrap_or(0);
         for _ in 0..64 {
-            let probe = Screen {
-                id: String::new(),
-                name: String::new(),
-                width: 1,
-                height: 1,
-                os: String::new(),
-                col: 0,
-                row: 0,
-                x,
-                y,
-            };
-            if !self.overlaps_any(&probe, None) {
+            if !self.overlaps_any(x, y) {
                 return (x, y);
             }
             x += TILE_W + TOUCH_GAP;
@@ -341,12 +301,12 @@ fn touches(a: &Screen, b: &Screen, edge: Edge) -> bool {
     match edge {
         Edge::Right => {
             let gap = b.x - (a.x + TILE_W);
-            gap >= -NEAR_GAP && gap <= NEAR_GAP && overlap_len(a, b, edge) >= MIN_OVERLAP
+            (-NEAR_GAP..=NEAR_GAP).contains(&gap) && overlap_len(a, b, edge) >= MIN_OVERLAP
         }
         Edge::Left => touches(b, a, Edge::Right),
         Edge::Down => {
             let gap = b.y - (a.y + TILE_H);
-            gap >= -NEAR_GAP && gap <= NEAR_GAP && overlap_len(a, b, edge) >= MIN_OVERLAP
+            (-NEAR_GAP..=NEAR_GAP).contains(&gap) && overlap_len(a, b, edge) >= MIN_OVERLAP
         }
         Edge::Up => touches(b, a, Edge::Down),
     }
@@ -386,12 +346,9 @@ pub fn hit_edge(x: i32, y: i32, width: u32, height: u32) -> Option<(Edge, i32, i
 mod tests {
     use super::*;
 
-    fn neighbor<'a>(layout: &'a Layout, from: &str, edge: Edge) -> Option<&'a str> {
-        layout
-            .links
-            .iter()
-            .find(|l| l.from == from && l.edge == edge)
-            .map(|l| l.to.as_str())
+    fn adjacent(layout: &Layout, from: &str, edge: Edge, to: &str) -> bool {
+        let find = |id: &str| layout.screens.iter().find(|s| s.id == id).unwrap();
+        touches(find(from), find(to), edge)
     }
 
     fn screen(id: &str, x: i32, y: i32) -> Screen {
@@ -425,9 +382,9 @@ mod tests {
             TILE_W + TOUCH_GAP + 40,
             TILE_H + TOUCH_GAP,
         ));
-        assert_eq!(neighbor(&layout, "left", Edge::Right), Some("right"));
-        assert_eq!(neighbor(&layout, "right", Edge::Down), Some("below"));
-        assert_eq!(neighbor(&layout, "left", Edge::Down), None);
+        assert!(adjacent(&layout, "left", Edge::Right, "right"));
+        assert!(adjacent(&layout, "right", Edge::Down, "below"));
+        assert!(!adjacent(&layout, "left", Edge::Down, "below"));
 
         let (target, _, _) = layout.cross("right", Edge::Down, 960, 1079).unwrap();
         assert_eq!(target, "below");
@@ -452,14 +409,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_screen_drops_links() {
+    fn removed_screen_is_no_longer_crossed_into() {
         let mut layout = Layout::default();
         layout.upsert_screen(screen("left", 0, 0));
         layout.upsert_screen(screen("right", TILE_W + TOUCH_GAP, 0));
         layout.remove_screen("right");
         assert_eq!(layout.screens.len(), 1);
         assert_eq!(layout.screens[0].id, "left");
-        assert!(layout.links.is_empty());
+        assert!(layout.cross("left", Edge::Right, 1919, 500).is_none());
     }
 
     #[test]
@@ -472,7 +429,6 @@ mod tests {
                 y: 0,
                 ..screen("b", 0, 0)
             }],
-            links: Vec::new(),
             free: false,
         };
         layout.migrate_grid();

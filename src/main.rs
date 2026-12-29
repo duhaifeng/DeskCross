@@ -45,12 +45,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_headless(args: Args) -> anyhow::Result<()> {
-    let config = config::Config::load_or_create()?;
-    let lang = config.language.resolve();
+    let config = std::sync::Arc::new(parking_lot::Mutex::new(config::Config::load_or_create()?));
+    let lang = config.lock().language.resolve();
     // 调用 src/engine.rs 的 start；--server 表示把本机设为主机
-    let handle = engine::start(config)?;
+    let handle = engine::start(config.clone())?;
     if args.server {
-        let id = handle.config.lock().id.clone();
+        let id = config.lock().id.clone();
         handle.set_primary(id);
     }
     if let Some(addr) = args.connect {

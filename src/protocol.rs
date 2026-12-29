@@ -1,31 +1,13 @@
+use crate::input::InputEvent;
 use serde::{Deserialize, Serialize};
 
-/// 7：布局带版本双向同步，从机修改也会写回主机。
-pub const PROTOCOL_VERSION: u16 = 7;
+/// 8：键鼠消息直接使用 InputEvent，布局不再携带相邻关系。
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const DEFAULT_PORT: u16 = 3333;
 pub const SERVICE_TYPE: &str = "_deskcross._tcp.local.";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const HEARTBEAT_MS: u64 = 2000;
 pub const CLIPBOARD_LIMIT: usize = 128 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Edge {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl Edge {
-    pub fn opposite(self) -> Self {
-        match self {
-            Edge::Left => Edge::Right,
-            Edge::Right => Edge::Left,
-            Edge::Up => Edge::Down,
-            Edge::Down => Edge::Up,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
@@ -55,36 +37,16 @@ pub enum Message {
         width: u32,
         height: u32,
     },
+    /// 开始控制对方，光标从 (x, y) 进入。
     Enter {
         x: i32,
         y: i32,
-        edge: Edge,
     },
     Leave,
-    MouseMove {
-        x: i32,
-        y: i32,
-    },
-    MouseRel {
-        dx: i32,
-        dy: i32,
-    },
-    MouseButton {
-        button: u8,
-        pressed: bool,
-    },
-    Wheel {
-        dx: i32,
-        dy: i32,
-    },
-    Key {
-        code: u32,
-        pressed: bool,
-    },
+    Input(InputEvent),
     Clipboard {
         text: String,
     },
-    Release,
     /// 发送方认定的主机；`addr` 供还没连上主机的电脑拨号。
     Primary {
         id: String,

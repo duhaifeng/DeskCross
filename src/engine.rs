@@ -1,44 +1,51 @@
+//! 引擎：监听端口、维护连接、作为主机时采集键鼠并决定光标去哪台电脑。
+//! 单条连接的握手和收发在 `engine/session.rs`。
+
+mod session;
+
 use crate::clipboard;
-use crate::config::{Config, TrustedPeer};
+use crate::config::{now_ms, Config, TrustedPeer};
+use crate::discovery::Discovery;
 use crate::input::{is_emergency_release, InputEvent};
-use crate::layout::{hit_edge, Screen};
-use crate::net::Stream;
-use tokio_rustls::TlsStream;
+use crate::layout::hit_edge;
 use crate::platform;
-use crate::protocol::{Message, PeerInfo, HEARTBEAT_MS, PROTOCOL_VERSION};
+use crate::protocol::{Message, HEARTBEAT_MS};
 use crate::tls::Identity;
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::net::{TcpListener, TcpStream};
+use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-#[derive(Debug, Clone)]
-pub struct EngineStatus {
-    pub running: bool,
-    pub primary_id: String,
-    pub local_name: String,
-    pub peers: Vec<String>,
-    pub active: String,
-    pub message: String,
-    pub logs: Vec<String>,
+/// 引擎最近发生的事，界面负责翻译成文字。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Idle,
+    Started,
+    Stopped,
+    Failed(String),
+    ConnectFailed(String),
+    PortFailed(String),
+    PeerConnected(String),
+    PeerDisconnected(String),
+    PrimaryChanged,
+    Controlling,
+    Released,
+    BeingControlled,
+    RemoteEnded,
 }
 
-impl Default for EngineStatus {
-    fn default() -> Self {
-        Self {
-            running: false,
-            primary_id: String::new(),
-            local_name: String::new(),
-            peers: Vec::new(),
-            active: "status.local".into(),
-            message: "status.idle".into(),
-            logs: Vec::new(),
-        }
-    }
+#[derive(Debug, Clone, Default)]
+pub struct EngineStatus {
+    pub running: bool,
+    /// 在线电脑的 (id, 名称)；名称可能重复，判断在线要用 id
+    pub peers: Vec<(String, String)>,
+    pub message: Status,
+    pub logs: Vec<Status>,
 }
 
 pub enum EngineCmd {
@@ -52,7 +59,6 @@ pub struct EngineHandle {
     stop: watch::Sender<bool>,
     cmd: mpsc::UnboundedSender<EngineCmd>,
     pub status: watch::Receiver<EngineStatus>,
-    pub config: Arc<Mutex<Config>>,
 }
 
 impl EngineHandle {
@@ -77,10 +83,6 @@ impl EngineHandle {
     }
 }
 
-/// 超过这个时间收不到对方任何数据就断开
-const PEER_TIMEOUT: Duration = Duration::from_secs(8);
-const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
-
 struct PeerLink {
     tx: mpsc::UnboundedSender<Message>,
     /// 对方监听的 `ip:port`
@@ -89,45 +91,13 @@ struct PeerLink {
     dialer: (String, u16),
 }
 
-type Peers = Mutex<HashMap<String, PeerLink>>;
-
-/// 正在被控制的电脑，以及光标在它屏幕上的位置。
-struct Remote {
-    id: String,
-    x: i32,
-    y: i32,
-}
-
-/// 被控端已经按下、还没松开的键；离开或断线时补发松开。
-#[derive(Default)]
-struct Pressed {
-    keys: HashSet<u32>,
-    buttons: HashSet<u8>,
-}
-
-impl Pressed {
-    fn release_all(&mut self) {
-        // 调用 src/platform/mod.rs 的 inject
-        for code in self.keys.drain() {
-            let _ = platform::inject(InputEvent::Key { code, pressed: false });
-        }
-        for button in self.buttons.drain() {
-            let _ = platform::inject(InputEvent::MouseButton { button, pressed: false });
-        }
-    }
-}
-
-impl Drop for Pressed {
-    fn drop(&mut self) {
-        self.release_all();
-    }
-}
-
 struct Shared {
+    /// 与界面共用同一份配置，双方都在锁内直接修改并保存
     config: Arc<Mutex<Config>>,
     status: watch::Sender<EngineStatus>,
     identity: Identity,
-    peers: Peers,
+    /// 需要同时持有两把锁时，先锁 config 再锁 peers
+    peers: Mutex<HashMap<String, PeerLink>>,
     /// 待处理的主机声明 (id, 设定时间, 地址)，统一交给 run 处理
     primary_tx: mpsc::UnboundedSender<(String, u64, String)>,
     /// 本机最近一次同步过的剪贴板内容
@@ -135,28 +105,21 @@ struct Shared {
 }
 
 /// 启动引擎：始终监听，任意一方发起连接都可以；谁是主机只看配置里的 primary。
-pub fn start(config: Config) -> anyhow::Result<EngineHandle> {
-    let port = config.port;
-    // 先探测端口，避免界面显示已启动、实际却没在听
-    std::net::TcpListener::bind(("::", port))
-        .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", port)))
-        .with_context(|| format!("cannot listen on port {port}"))?;
+pub fn start(config: Arc<Mutex<Config>>) -> anyhow::Result<EngineHandle> {
+    // 在这里就绑定端口，端口被占用时界面能立刻看到错误
+    let listener = bind_listener(config.lock().port)?;
     let identity = Identity::load_or_create()?;
     let (status_tx, status_rx) = watch::channel(EngineStatus {
         running: true,
-        primary_id: config.primary_id.clone(),
-        local_name: config.name.clone(),
         peers: Vec::new(),
-        active: config.name.clone(),
-        message: "status.started".into(),
-        logs: vec!["status.started".into()],
+        message: Status::Started,
+        logs: vec![Status::Started],
     });
     let (stop_tx, stop_rx) = watch::channel(false);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (primary_tx, primary_rx) = mpsc::unbounded_channel();
-    let config = Arc::new(Mutex::new(config));
     let shared = Arc::new(Shared {
-        config: config.clone(),
+        config,
         status: status_tx,
         identity,
         peers: Mutex::new(HashMap::new()),
@@ -172,9 +135,9 @@ pub fn start(config: Config) -> anyhow::Result<EngineHandle> {
                 .expect("runtime");
             rt.block_on(async move {
                 // 调用本文件的 run
-                let message = match run(shared.clone(), stop_rx, cmd_rx, primary_rx).await {
-                    Ok(()) => "status.stopped".into(),
-                    Err(err) => format!("status.stopped_err:{err:#}"),
+                let message = match run(shared.clone(), listener, stop_rx, cmd_rx, primary_rx).await {
+                    Ok(()) => Status::Stopped,
+                    Err(err) => Status::Failed(format!("{err:#}")),
                 };
                 let _ = platform::grab_local_input(false);
                 update_status(&shared, |s| {
@@ -187,43 +150,28 @@ pub fn start(config: Config) -> anyhow::Result<EngineHandle> {
         stop: stop_tx,
         cmd: cmd_tx,
         status: status_rx,
-        config,
     })
 }
 
+fn bind_listener(port: u16) -> anyhow::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(("::", port))
+        .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", port)))
+        .with_context(|| format!("cannot listen on port {port}"))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
 fn update_status(shared: &Shared, f: impl FnOnce(&mut EngineStatus)) {
-    let mut cur = shared.status.borrow().clone();
-    let previous = cur.message.clone();
-    f(&mut cur);
-    if cur.message != previous && !cur.message.is_empty() {
-        cur.logs.push(cur.message.clone());
-        if cur.logs.len() > 200 {
-            let extra = cur.logs.len() - 200;
-            cur.logs.drain(0..extra);
+    shared.status.send_modify(|cur| {
+        let previous = cur.message.clone();
+        f(cur);
+        if cur.message != previous {
+            cur.logs.push(cur.message.clone());
+            if cur.logs.len() > 200 {
+                cur.logs.remove(0);
+            }
         }
-    }
-    let _ = shared.status.send(cur);
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn local_peer(shared: &Shared) -> PeerInfo {
-    let cfg = shared.config.lock();
-    let (w, h) = platform::screen_size();
-    PeerInfo {
-        id: cfg.id.clone(),
-        name: cfg.name.clone(),
-        os: platform::os_name().into(),
-        width: w,
-        height: h,
-        fingerprint: shared.identity.fingerprint.clone(),
-        port: cfg.port,
-    }
+    });
 }
 
 /// 本机当前认定的主机，附带能拨通它的地址。
@@ -256,55 +204,98 @@ fn layout_msg(shared: &Shared) -> Message {
     }
 }
 
+/// 对方在线才发送，返回是否发出。
+fn send_to(shared: &Shared, id: &str, msg: Message) -> bool {
+    shared.peers.lock().get(id).is_some_and(|peer| peer.tx.send(msg).is_ok())
+}
+
+/// 发给所有在线电脑，`except` 是不需要再收到的那一台。
+fn broadcast(shared: &Shared, msg: Message, except: Option<&str>) {
+    for (id, peer) in shared.peers.lock().iter() {
+        if except != Some(id.as_str()) {
+            let _ = peer.tx.send(msg.clone());
+        }
+    }
+}
+
+/// 移除一台电脑并同步给其他电脑。`from` 是转告本机的那台；为 None 表示由本机发起。
+fn remove_computer(shared: &Shared, id: &str, from: Option<&str>) {
+    let local_id = shared.config.lock().id.clone();
+    if id == local_id {
+        return;
+    }
+    send_to(shared, id, Message::Removed);
+    if from.is_none() {
+        // 其他在线电脑也要从布局里拿掉，否则下次同步会加回来
+        broadcast(shared, Message::DropComputer { id: id.to_string() }, Some(id));
+    }
+    shared.peers.lock().remove(id);
+    let was_primary = {
+        let mut cfg = shared.config.lock();
+        let was_primary = cfg.primary_id == id;
+        // 调用 src/config.rs 的 forget_computer / bump_layout
+        cfg.forget_computer(id);
+        cfg.bump_layout();
+        let _ = cfg.save();
+        was_primary
+    };
+    // 调用本文件的 layout_msg：把删除后的布局同步给剩下的电脑
+    broadcast(shared, layout_msg(shared), from);
+    if was_primary && from.is_none() {
+        claim_primary(shared, local_id);
+    }
+}
+
+/// 以当前时间声明新主机，由 run 采纳并通知其他电脑。
+fn claim_primary(shared: &Shared, id: String) {
+    let at = now_ms().max(shared.config.lock().primary_at + 1);
+    let _ = shared.primary_tx.send((id, at, String::new()));
+}
+
 async fn run(
     shared: Arc<Shared>,
+    listener: std::net::TcpListener,
     mut stop: watch::Receiver<bool>,
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>,
     mut primary_rx: mpsc::UnboundedReceiver<(String, u64, String)>,
 ) -> anyhow::Result<()> {
-    let port = shared.config.lock().port;
-    let instance = shared.config.lock().name.clone();
+    let mut port = listener.local_addr()?.port();
+    let mut listener = TcpListener::from_std(listener)?;
     let local_id = shared.config.lock().id.clone();
-    let mut discovery = None;
-    let listener = match TcpListener::bind(("::", port)).await {
-        Ok(listener) => listener,
-        Err(_) => TcpListener::bind(("0.0.0.0", port))
-            .await
-            .with_context(|| format!("cannot listen on port {port}"))?,
-    };
+    // 正在广播的 (名称, 端口)，任意一项变了就重新广播
+    let mut discovery: Option<((String, u16), Discovery)> = None;
     let (input_tx, mut input_rx) = mpsc::unbounded_channel();
     // 调用 src/platform/mod.rs 的 prepare；失败时作为主机只是无法移回光标，作为从机会在注入时报错
     if let Err(err) = platform::prepare() {
         tracing::warn!("{err:#}");
     }
     let mut capture = None;
-    let mut active: Option<Remote> = None;
-    let mut held = HashSet::new();
-    let mut buttons = HashSet::new();
+    let mut control = Control {
+        shared: shared.clone(),
+        local_id: local_id.clone(),
+        size: platform::screen_size(),
+        active: None,
+        keys: HashSet::new(),
+        buttons: HashSet::new(),
+    };
     let mut dialing: Option<(String, tokio::task::JoinHandle<()>)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
 
     loop {
         // 只有主机采集键鼠
-        let primary_id = shared.config.lock().primary_id.clone();
-        if primary_id == local_id && capture.is_none() {
-            held.clear();
-            buttons.clear();
+        let is_primary = shared.config.lock().primary_id == local_id;
+        if is_primary && capture.is_none() {
+            control.keys.clear();
+            control.buttons.clear();
             // 调用 src/platform/mod.rs 的 start_capture
             capture = Some(platform::start_capture(input_tx.clone())?);
-        } else if primary_id != local_id && capture.is_some() {
-            if let Some(remote) = &active {
-                send_to(&shared.peers, &remote.id, Message::Leave);
-                release_control(&shared, &mut active, screen_center());
-            }
+        } else if !is_primary && capture.is_some() {
+            control.take_back();
             capture = None;
         }
-        if shared.status.borrow().primary_id != primary_id {
-            update_status(&shared, |s| s.primary_id = primary_id.clone());
-        }
         // 被控电脑掉线时立即收回键鼠
-        if active.as_ref().is_some_and(|r| !shared.peers.lock().contains_key(&r.id)) {
-            release_control(&shared, &mut active, screen_center());
+        if control.active.as_ref().is_some_and(|r| !shared.peers.lock().contains_key(&r.id)) {
+            control.take_back();
         }
         tokio::select! {
             _ = stop.changed() => {
@@ -313,44 +304,13 @@ async fn run(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(EngineCmd::Connect(addr)) => {
-                        // 调用本文件的 dial
-                        tokio::spawn(dial(shared.clone(), addr));
+                        // 调用 src/engine/session.rs 的 dial
+                        tokio::spawn(session::dial(shared.clone(), addr));
                     }
-                    Some(EngineCmd::SetPrimary(id)) => {
-                        let at = now_ms().max(shared.config.lock().primary_at + 1);
-                        let _ = shared.primary_tx.send((id, at, String::new()));
-                    }
-                    Some(EngineCmd::RemoveComputer(id)) => {
-                        if id != local_id {
-                            send_to(&shared.peers, &id, Message::Removed);
-                            // 其他在线电脑也要从布局里拿掉，否则主机下次同步会加回来
-                            for (peer_id, peer) in shared.peers.lock().iter() {
-                                if peer_id != &id {
-                                    let _ = peer.tx.send(Message::DropComputer { id: id.clone() });
-                                }
-                            }
-                            shared.peers.lock().remove(&id);
-                            let mut cfg = shared.config.lock();
-                            // 调用 src/config.rs 的 forget_computer
-                            cfg.forget_computer(&id);
-                            // 调用 src/config.rs 的 bump_layout
-                            cfg.bump_layout(now_ms());
-                            let _ = cfg.save();
-                            drop(cfg);
-                            // 调用本文件的 layout_msg：把删除后的布局同步给剩下的电脑
-                            let msg = layout_msg(&shared);
-                            for peer in shared.peers.lock().values() {
-                                let _ = peer.tx.send(msg.clone());
-                            }
-                        }
-                    }
-                    Some(EngineCmd::PushLayout) => {
-                        // 调用本文件的 layout_msg：界面改完布局后立刻发给所有在线电脑
-                        let msg = layout_msg(&shared);
-                        for peer in shared.peers.lock().values() {
-                            let _ = peer.tx.send(msg.clone());
-                        }
-                    }
+                    Some(EngineCmd::SetPrimary(id)) => claim_primary(&shared, id),
+                    Some(EngineCmd::RemoveComputer(id)) => remove_computer(&shared, &id, None),
+                    // 界面改完布局后立刻发给所有在线电脑
+                    Some(EngineCmd::PushLayout) => broadcast(&shared, layout_msg(&shared), None),
                     None => return Ok(()),
                 }
             }
@@ -372,114 +332,62 @@ async fn run(
                     let _ = cfg.save();
                 }
                 // 调用本文件的 primary_msg：把新主机告诉所有已连接的电脑
-                let msg = primary_msg(&shared);
-                for peer in shared.peers.lock().values() {
-                    let _ = peer.tx.send(msg.clone());
-                }
-                update_status(&shared, |s| s.message = "status.primary_changed".into());
+                broadcast(&shared, primary_msg(&shared), None);
+                update_status(&shared, |s| s.message = Status::PrimaryChanged);
             }
             accept = listener.accept() => {
                 let (tcp, _) = accept?;
-                let shared = shared.clone();
-                tokio::spawn(async move {
-                    // 调用本文件的 handle_conn
-                    if let Err(err) = handle_conn(shared, tcp, false).await {
-                        tracing::warn!("peer disconnected: {err:#}");
-                    }
-                });
+                // 调用 src/engine/session.rs 的 accept
+                tokio::spawn(session::accept(shared.clone(), tcp));
             }
             ev = input_rx.recv() => {
                 let Some(ev) = ev else { return Ok(()) };
-                if capture.is_none() {
-                    continue;
-                }
-                match ev {
-                    InputEvent::Key { code, pressed } => {
-                        if pressed { held.insert(code); } else { held.remove(&code); }
-                        if is_emergency_release(&held, code, pressed) {
-                            if let Some(remote) = &active {
-                                send_to(&shared.peers, &remote.id, Message::Leave);
-                                release_control(&shared, &mut active, screen_center());
-                            }
-                            continue;
-                        }
-                    }
-                    InputEvent::MouseButton { button, pressed } => {
-                        if pressed { buttons.insert(button); } else { buttons.remove(&button); }
-                    }
-                    _ => {}
-                }
-                match ev {
-                    // 光标在本机：贴到屏幕边缘时切到布局里相邻的电脑
-                    InputEvent::MouseMove { x, y } => {
-                        if active.is_some() || !buttons.is_empty() {
-                            continue;
-                        }
-                        let (w, h) = platform::screen_size();
-                        let Some((edge, ex, ey)) = hit_edge(x, y, w, h) else { continue };
-                        // 调用 src/layout.rs 的 Layout::cross
-                        let hit = shared.config.lock().layout.cross(&local_id, edge, ex, ey);
-                        let Some((id, nx, ny)) = hit else { continue };
-                        if !send_to(&shared.peers, &id, Message::Enter { x: nx, y: ny, edge: edge.opposite() }) {
-                            continue;
-                        }
-                        let _ = platform::grab_local_input(true);
-                        update_status(&shared, |s| {
-                            s.active = id.clone();
-                            s.message = "status.controlling".into();
-                        });
-                        active = Some(Remote { id, x: nx, y: ny });
-                    }
-                    // 光标在对方屏幕：主机按对方的分辨率维护坐标
-                    InputEvent::MouseRel { dx, dy } => {
-                        let Some(remote) = active.as_mut() else { continue };
-                        // 调用 src/layout.rs 的 Layout::travel
-                        let (id, x, y) = shared.config.lock().layout.travel(&remote.id, (remote.x, remote.y), (dx, dy), !buttons.is_empty());
-                        if id == remote.id {
-                            (remote.x, remote.y) = (x, y);
-                            send_to(&shared.peers, &id, Message::MouseMove { x, y });
-                        } else if id == local_id {
-                            send_to(&shared.peers, &remote.id, Message::Leave);
-                            release_control(&shared, &mut active, (x, y));
-                        // 从机不使用 edge 字段
-                        } else if send_to(&shared.peers, &id, Message::Enter { x, y, edge: crate::protocol::Edge::Left }) {
-                            send_to(&shared.peers, &remote.id, Message::Leave);
-                            update_status(&shared, |s| s.active = id.clone());
-                            *remote = Remote { id, x, y };
-                        } else {
-                            // 那一侧的电脑不在线，停在当前屏幕边缘
-                            let (_, x, y) = shared.config.lock().layout.travel(&remote.id, (remote.x, remote.y), (dx, dy), true);
-                            (remote.x, remote.y) = (x, y);
-                            send_to(&shared.peers, &remote.id, Message::MouseMove { x, y });
-                        }
-                    }
-                    other => {
-                        if let Some(remote) = &active {
-                            send_to(&shared.peers, &remote.id, input_to_msg(other));
-                        }
-                    }
+                if capture.is_some() {
+                    control.on_input(ev);
                 }
             }
             _ = tick.tick() => {
-                let want = shared.config.lock().discoverable;
-                if want && discovery.is_none() {
-                    discovery = crate::discovery::Discovery::start(&instance, &local_id, port).ok();
-                } else if !want {
+                control.size = platform::screen_size();
+                let (name, want_port, discoverable, clipboard_on) = {
+                    let cfg = shared.config.lock();
+                    (cfg.name.clone(), cfg.port, cfg.discoverable, cfg.clipboard)
+                };
+                if want_port != port {
+                    // 调用本文件的 bind_listener：换端口时已有连接不断开
+                    match bind_listener(want_port).and_then(|l| Ok(TcpListener::from_std(l)?)) {
+                        Ok(new) => {
+                            listener = new;
+                            port = want_port;
+                            // 重新握手一次，让对方记住新端口；重复的连接会自动合并
+                            for peer in shared.peers.lock().values() {
+                                tokio::spawn(session::dial(shared.clone(), peer.addr.clone()));
+                            }
+                        }
+                        Err(err) => {
+                            let mut cfg = shared.config.lock();
+                            cfg.port = port;
+                            let _ = cfg.save();
+                            drop(cfg);
+                            update_status(&shared, |s| s.message = Status::PortFailed(format!("{err:#}")));
+                        }
+                    }
+                }
+                let service = (name, port);
+                if !discoverable || discovery.as_ref().is_some_and(|(old, _)| *old != service) {
                     discovery = None;
                 }
-                // 主机和从机都广播当前布局，漏掉的修改会在下一次心跳补齐
-                let msg = layout_msg(&shared);
-                for peer in shared.peers.lock().values() {
-                    let _ = peer.tx.send(msg.clone());
+                if discoverable && discovery.is_none() {
+                    // 调用 src/discovery.rs 的 Discovery::start
+                    discovery = Discovery::start(&service.0, &local_id, port).ok().map(|d| (service, d));
                 }
-                if shared.config.lock().clipboard {
+                // 主机和从机都广播当前布局，漏掉的修改会在下一次心跳补齐
+                broadcast(&shared, layout_msg(&shared), None);
+                if clipboard_on {
                     if let Ok(Some(text)) = clipboard::read_text() {
                         let mut last_clip = shared.last_clip.lock();
                         if text != *last_clip {
                             *last_clip = text.clone();
-                            for peer in shared.peers.lock().values() {
-                                let _ = peer.tx.send(Message::Clipboard { text: text.clone() });
-                            }
+                            broadcast(&shared, Message::Clipboard { text }, None);
                         }
                     }
                 }
@@ -497,7 +405,7 @@ async fn run(
                 };
                 if let Some((id, addr)) = target {
                     if !dialing.as_ref().is_some_and(|(old, task)| *old == id && !task.is_finished()) {
-                        dialing = Some((id, tokio::spawn(dial(shared.clone(), addr))));
+                        dialing = Some((id, tokio::spawn(session::dial(shared.clone(), addr))));
                     }
                 }
             }
@@ -505,301 +413,106 @@ async fn run(
     }
 }
 
-fn screen_center() -> (i32, i32) {
-    let (w, h) = platform::screen_size();
-    (w as i32 / 2, h as i32 / 2)
+/// 正在被控制的电脑，以及光标在它屏幕上的位置。
+struct Remote {
+    id: String,
+    x: i32,
+    y: i32,
 }
 
-/// 对方在线才发送，返回是否发出。
-fn send_to(peers: &Peers, id: &str, msg: Message) -> bool {
-    peers.lock().get(id).is_some_and(|peer| peer.tx.send(msg).is_ok())
+/// 主机端的键鼠去向：光标在本机还是在某台电脑上。
+struct Control {
+    shared: Arc<Shared>,
+    local_id: String,
+    /// 本机屏幕尺寸；查询较慢，每次心跳刷新，不在鼠标事件里查
+    size: (u32, u32),
+    active: Option<Remote>,
+    keys: HashSet<u32>,
+    buttons: HashSet<u8>,
 }
 
-/// 收回键鼠，并把本机光标放到 `point`，避免停在边缘上立刻又切出去。
-fn release_control(shared: &Shared, active: &mut Option<Remote>, point: (i32, i32)) {
-    *active = None;
-    // 调用 src/platform/mod.rs 的 grab_local_input / warp_cursor
-    let _ = platform::grab_local_input(false);
-    let _ = platform::warp_cursor(point.0, point.1);
-    update_status(shared, |s| {
-        s.active = s.local_name.clone();
-        s.message = "status.released".into();
-    });
-}
-
-/// 主动连接对方，连上后与被连接走同一套处理。
-async fn dial(shared: Arc<Shared>, addr: String) {
-    let mut result = Err(anyhow!("cannot connect to {addr}"));
-    // 调用 src/discovery.rs 的 connect_targets：主机名可能解析到错误网卡，逐个尝试
-    for target in crate::discovery::connect_targets(&addr) {
-        match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&target)).await {
-            Ok(Ok(tcp)) => {
-                // 调用本文件的 handle_conn
-                result = handle_conn(shared.clone(), tcp, true).await;
-                break;
-            }
-            Ok(Err(err)) => result = Err(err).with_context(|| format!("cannot connect to {target}")),
-            Err(_) => result = Err(anyhow!("cannot connect to {target}: timed out")),
-        }
-    }
-    if let Err(err) = result {
-        update_status(&shared, |s| s.message = format!("status.connect_err:{err:#}"));
-    }
-}
-
-/// 一条已建立的 TCP 连接。`outbound` 只决定握手时谁先开口，与主从无关。
-async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, outbound: bool) -> anyhow::Result<()> {
-    tcp.set_nodelay(true)?;
-    let addr = tcp.peer_addr()?;
-    let dialer_port = if outbound { tcp.local_addr()?.port() } else { addr.port() };
-    // 调用本文件的 local_peer、src/net.rs 的 Stream::new
-    let (mut stream, peer) = if outbound {
-        let server_name = rustls::pki_types::ServerName::try_from("deskcross.local")?.to_owned();
-        let tls = Identity::connector()?.connect(server_name, tcp).await?;
-        let mut stream = Stream::new(TlsStream::from(tls));
-        stream
-            .send(&Message::Hello { version: PROTOCOL_VERSION, peer: local_peer(&shared) })
-            .await?;
-        let Message::HelloAck { peer, accepted, reason } = stream.recv().await? else {
-            anyhow::bail!("expected hello ack");
-        };
-        if !accepted {
-            anyhow::bail!(reason);
-        }
-        (stream, peer)
-    } else {
-        let tls = shared.identity.acceptor()?.accept(tcp).await?;
-        let mut stream = Stream::new(TlsStream::from(tls));
-        let Message::Hello { version, peer } = stream.recv().await? else {
-            anyhow::bail!("expected hello");
-        };
-        let accepted = version == PROTOCOL_VERSION;
-        let reason = if accepted { String::new() } else { "protocol version mismatch".into() };
-        stream
-            .send(&Message::HelloAck { peer: local_peer(&shared), accepted, reason })
-            .await?;
-        if !accepted {
-            anyhow::bail!("protocol version mismatch");
-        }
-        (stream, peer)
-    };
-    let local_id = shared.config.lock().id.clone();
-    if peer.id == local_id {
-        anyhow::bail!("cannot connect to this computer");
-    }
-    let peer_port = if peer.port == 0 { crate::protocol::DEFAULT_PORT } else { peer.port };
-    let peer_ip = addr.ip().to_canonical();
-    {
-        let mut cfg = shared.config.lock();
-        cfg.removed.retain(|old| old != &peer.id);
-        cfg.trust(peer.id.clone(), peer.name.clone(), peer.fingerprint.clone());
-        cfg.remember_peer_addr(&peer.id, peer_ip.to_string(), peer_port);
-        // 调用 src/config.rs 的 ensure_local_screen
-        cfg.ensure_local_screen();
-        let known = cfg.layout.screens.iter().any(|screen| screen.id == peer.id);
-        cfg.layout.upsert_screen(Screen {
-            id: peer.id.clone(),
-            name: peer.name.clone(),
-            width: peer.width,
-            height: peer.height,
-            os: peer.os.clone(),
-            col: 0,
-            row: 0,
-            x: 0,
-            y: 0,
-        });
-        if !known {
-            // 调用 src/config.rs 的 bump_layout：新电脑进入画布也算一次布局修改
-            cfg.bump_layout(now_ms());
-        }
-        // 双方都没手动设过主机时，以被连接的一方为准
-        if !outbound && cfg.primary_at == 0 {
-            cfg.primary_at = 1;
-        }
-        cfg.save()?;
-    }
-
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    // 调用本文件的 primary_msg：连上后互报主机，后设定者生效
-    let _ = tx.send(primary_msg(&shared));
-    // 调用本文件的 layout_msg：连上后立刻交换布局
-    let _ = tx.send(layout_msg(&shared));
-    {
-        let dialer = (if outbound { local_id } else { peer.id.clone() }, dialer_port);
-        let mut peers = shared.peers.lock();
-        // 同一台电脑出现两条连接时只保留发起方较小的一条，两端结论一致
-        if peers.get(&peer.id).is_some_and(|link| link.dialer < dialer) {
-            return Ok(());
-        }
-        // 调用 src/discovery.rs 的 format_host_port
-        let addr = crate::discovery::format_host_port(peer_ip, peer_port);
-        peers.insert(peer.id.clone(), PeerLink { tx, addr, dialer });
-    }
-    update_status(&shared, |s| {
-        if !s.peers.contains(&peer.name) {
-            s.peers.push(peer.name.clone());
-        }
-        s.message = format!("status.peer_connected:{}", peer.name);
-    });
-
-    let mut pressed_keys = Pressed::default();
-    let mut tick = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
-    let mut last_seen = Instant::now();
-    let result: anyhow::Result<()> = loop {
-        tokio::select! {
-            incoming = stream.recv() => {
-                let incoming = match incoming {
-                    Ok(incoming) => incoming,
-                    Err(err) => break Err(err),
-                };
-                last_seen = Instant::now();
-                // 只接受主机发来的键鼠和布局
-                let from_primary = shared.config.lock().primary_id == peer.id;
-                let done = match incoming {
-                    Message::Enter { x, y, .. } if from_primary => {
-                        update_status(&shared, |s| {
-                            s.active = s.local_name.clone();
-                            s.message = "status.being_controlled".into();
-                        });
-                        platform::warp_cursor(x, y)
-                    }
-                    Message::Leave | Message::Release => {
-                        pressed_keys.release_all();
-                        update_status(&shared, |s| s.message = "status.remote_ended".into());
-                        Ok(())
-                    }
-                    Message::MouseMove { x, y } if from_primary => platform::inject(InputEvent::MouseMove { x, y }),
-                    Message::MouseButton { button, pressed } if from_primary => {
-                        if pressed { pressed_keys.buttons.insert(button); } else { pressed_keys.buttons.remove(&button); }
-                        platform::inject(InputEvent::MouseButton { button, pressed })
-                    }
-                    Message::Wheel { dx, dy } if from_primary => platform::inject(InputEvent::Wheel { dx, dy }),
-                    Message::Key { code, pressed } if from_primary => {
-                        if pressed { pressed_keys.keys.insert(code); } else { pressed_keys.keys.remove(&code); }
-                        platform::inject(InputEvent::Key { code, pressed })
-                    }
-                    Message::Clipboard { text } => {
-                        let _ = clipboard::write_text(&text);
-                        // 主机不记录，下一次 tick 会转发给其他电脑
-                        if from_primary {
-                            *shared.last_clip.lock() = text;
-                        }
-                        Ok(())
-                    }
-                    Message::ScreenInfo { width, height } => {
-                        let mut cfg = shared.config.lock();
-                        if cfg.trusted.iter().any(|p| p.id == peer.id) {
-                            cfg.layout.upsert_screen(Screen {
-                                id: peer.id.clone(),
-                                name: peer.name.clone(),
-                                width,
-                                height,
-                                os: peer.os.clone(),
-                                col: 0,
-                                row: 0,
-                                x: 0,
-                                y: 0,
-                            });
-                            let _ = cfg.save();
-                        }
-                        Ok(())
-                    }
-                    Message::Primary { id, at, addr } => {
-                        let _ = shared.primary_tx.send((id, at, addr));
-                        Ok(())
-                    }
-                    Message::LayoutSync { layout, at, writer } => {
-                        let accepted = {
-                            let mut cfg = shared.config.lock();
-                            // 调用 src/config.rs 的 adopt_layout：只接受更新的布局版本
-                            let accepted = cfg.adopt_layout(layout, at, &writer);
-                            if accepted {
-                                let _ = cfg.save();
-                            }
-                            accepted
-                        };
-                        if accepted {
-                            // 调用本文件的 layout_msg：转给其他电脑，主机和从机保持同一份布局
-                            let msg = layout_msg(&shared);
-                            for (peer_id, link) in shared.peers.lock().iter() {
-                                if peer_id != &peer.id {
-                                    let _ = link.tx.send(msg.clone());
-                                }
-                            }
-                        }
-                        Ok(())
-                    }
-                    Message::Removed => {
-                        let mut cfg = shared.config.lock();
-                        cfg.remember_peer_addr(&peer.id, String::new(), 0);
-                        let _ = cfg.save();
-                        Ok(())
-                    }
-                    Message::DropComputer { id } => {
-                        let local_id = shared.config.lock().id.clone();
-                        if id != local_id {
-                            send_to(&shared.peers, &id, Message::Removed);
-                            shared.peers.lock().remove(&id);
-                            let mut cfg = shared.config.lock();
-                            // 调用 src/config.rs 的 forget_computer
-                            cfg.forget_computer(&id);
-                            // 调用 src/config.rs 的 bump_layout
-                            cfg.bump_layout(now_ms());
-                            let _ = cfg.save();
-                            drop(cfg);
-                            // 调用本文件的 layout_msg
-                            let msg = layout_msg(&shared);
-                            for (peer_id, link) in shared.peers.lock().iter() {
-                                if peer_id != &peer.id {
-                                    let _ = link.tx.send(msg.clone());
-                                }
-                            }
-                        }
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                };
-                if let Err(err) = done {
-                    break Err(err);
+impl Control {
+    fn on_input(&mut self, ev: InputEvent) {
+        match ev {
+            InputEvent::Key { code, pressed } => {
+                if pressed { self.keys.insert(code); } else { self.keys.remove(&code); }
+                if is_emergency_release(&self.keys, code, pressed) {
+                    self.take_back();
+                    return;
                 }
             }
-            outgoing = rx.recv() => {
-                // 通道关闭说明这条连接已被移除或替换
-                let Some(msg) = outgoing else { break Ok(()) };
-                if let Err(err) = stream.send(&msg).await { break Err(err); }
+            InputEvent::MouseButton { button, pressed } => {
+                if pressed { self.buttons.insert(button); } else { self.buttons.remove(&button); }
             }
-            _ = tick.tick() => {
-                if last_seen.elapsed() > PEER_TIMEOUT { break Err(anyhow!("connection timed out")); }
-                let (width, height) = platform::screen_size();
-                if let Err(err) = stream.send(&Message::ScreenInfo { width, height }).await { break Err(err); }
+            _ => {}
+        }
+        match (ev, &self.active) {
+            (InputEvent::MouseMove { x, y }, None) => self.leave_local(x, y),
+            (InputEvent::MouseRel { dx, dy }, Some(_)) => self.move_remote(dx, dy),
+            (InputEvent::MouseMove { .. } | InputEvent::MouseRel { .. }, _) | (_, None) => {}
+            (other, Some(remote)) => {
+                send_to(&self.shared, &remote.id, Message::Input(other));
             }
         }
-    };
-    drop(rx);
-    let offline = {
-        let mut peers = shared.peers.lock();
-        if peers.get(&peer.id).is_some_and(|link| link.tx.is_closed()) {
-            peers.remove(&peer.id);
-        }
-        !peers.contains_key(&peer.id)
-    };
-    // 还有另一条连接时，这条的结束不算掉线
-    if !offline {
-        return Ok(());
     }
-    update_status(&shared, |s| {
-        s.peers.retain(|n| n != &peer.name);
-        s.message = format!("status.peer_disconnected:{}", peer.name);
-    });
-    result
+
+    /// 光标在本机：贴到屏幕边缘时切到布局里相邻的电脑。
+    fn leave_local(&mut self, x: i32, y: i32) {
+        if !self.buttons.is_empty() {
+            return;
+        }
+        let Some((edge, ex, ey)) = hit_edge(x, y, self.size.0, self.size.1) else { return };
+        // 调用 src/layout.rs 的 Layout::cross
+        let hit = self.shared.config.lock().layout.cross(&self.local_id, edge, ex, ey);
+        let Some((id, x, y)) = hit else { return };
+        if !send_to(&self.shared, &id, Message::Enter { x, y }) {
+            return;
+        }
+        let _ = platform::grab_local_input(true);
+        update_status(&self.shared, |s| s.message = Status::Controlling);
+        self.active = Some(Remote { id, x, y });
+    }
+
+    /// 光标在对方屏幕：主机按对方的分辨率维护坐标。
+    fn move_remote(&mut self, dx: i32, dy: i32) {
+        let Some(remote) = self.active.as_mut() else { return };
+        let shared = &self.shared;
+        let from = (remote.x, remote.y);
+        // 调用 src/layout.rs 的 Layout::travel
+        let (id, x, y) =
+            shared.config.lock().layout.travel(&remote.id, from, (dx, dy), !self.buttons.is_empty());
+        if id == self.local_id {
+            send_to(shared, &remote.id, Message::Leave);
+            self.release((x, y));
+        } else if id != remote.id && send_to(shared, &id, Message::Enter { x, y }) {
+            send_to(shared, &remote.id, Message::Leave);
+            *remote = Remote { id, x, y };
+        } else {
+            // 没有切屏；或那一侧的电脑不在线，停在当前屏幕边缘
+            let (_, x, y) = shared.config.lock().layout.travel(&remote.id, from, (dx, dy), true);
+            (remote.x, remote.y) = (x, y);
+            send_to(shared, &remote.id, Message::Input(InputEvent::MouseMove { x, y }));
+        }
+    }
+
+    /// 主动收回键鼠，光标放回本机屏幕中央。
+    fn take_back(&mut self) {
+        if let Some(remote) = &self.active {
+            send_to(&self.shared, &remote.id, Message::Leave);
+            self.release((self.size.0 as i32 / 2, self.size.1 as i32 / 2));
+        }
+    }
+
+    /// 结束控制，并把本机光标放到 `point`，避免停在边缘上立刻又切出去。
+    fn release(&mut self, point: (i32, i32)) {
+        self.active = None;
+        // 调用 src/platform/mod.rs 的 grab_local_input / warp_cursor
+        let _ = platform::grab_local_input(false);
+        let _ = platform::warp_cursor(point.0, point.1);
+        update_status(&self.shared, |s| s.message = Status::Released);
+    }
 }
 
-fn input_to_msg(ev: InputEvent) -> Message {
-    match ev {
-        InputEvent::MouseMove { x, y } => Message::MouseMove { x, y },
-        InputEvent::MouseRel { dx, dy } => Message::MouseRel { dx, dy },
-        InputEvent::MouseButton { button, pressed } => Message::MouseButton { button, pressed },
-        InputEvent::Wheel { dx, dy } => Message::Wheel { dx, dy },
-        InputEvent::Key { code, pressed } => Message::Key { code, pressed },
-    }
-}
+#[cfg(test)]
+#[path = "engine/tests.rs"]
+mod tests;

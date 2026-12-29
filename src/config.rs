@@ -1,9 +1,10 @@
-use crate::layout::Layout;
+use crate::layout::{Layout, Screen};
 use anyhow::Context;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,34 +73,18 @@ fn default_true() -> bool {
 }
 
 impl Config {
-    pub fn load_or_create() -> anyhow::Result<Self> {
-        let path = config_path()?;
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let mut cfg: Config = serde_json::from_str(&text)?;
-            let migrated = !cfg.layout.free;
-            cfg.layout.migrate_grid();
-            cfg.ensure_local_screen();
-            let previous_primary = cfg.primary_id.clone();
-            cfg.ensure_primary();
-            if migrated || cfg.primary_id != previous_primary {
-                cfg.save()?;
-            }
-            return Ok(cfg);
-        }
+    /// 默认配置：主机是本机，画布上只有本机屏幕。
+    pub fn new(id: String, name: String) -> Self {
         let mut cfg = Config {
-            id: Uuid::new_v4().to_string(),
-            name: hostname::get()
-                .ok()
-                .and_then(|h| h.into_string().ok())
-                .unwrap_or_else(|| "deskcross".into()),
+            primary_id: id.clone(),
+            id,
+            name,
             port: crate::protocol::DEFAULT_PORT,
             clipboard: true,
             discoverable: true,
             layout: Layout::default(),
             trusted: Vec::new(),
             language: crate::i18n::LanguagePref::System,
-            primary_id: String::new(),
             primary_at: 0,
             canvas_pan_x: 0.0,
             canvas_pan_y: 0.0,
@@ -108,23 +93,66 @@ impl Config {
             layout_writer: String::new(),
             last_server_addr: String::new(),
         };
-        cfg.primary_id = cfg.id.clone();
         cfg.ensure_local_screen();
+        cfg
+    }
+
+    pub fn load_or_create() -> anyhow::Result<Self> {
+        let path = config_path()?;
+        if !path.exists() {
+            return Self::create();
+        }
+        let text = fs::read_to_string(&path)?;
+        let mut cfg: Config = serde_json::from_str(&text)?;
+        let migrated = !cfg.layout.free;
+        cfg.layout.migrate_grid();
+        cfg.ensure_local_screen();
+        let previous_primary = cfg.primary_id.clone();
         cfg.ensure_primary();
+        if migrated || cfg.primary_id != previous_primary {
+            cfg.save()?;
+        }
+        Ok(cfg)
+    }
+
+    /// 配置读不出来时，把原文件改名为 `config.json.bak` 再新建，不直接覆盖用户数据。
+    pub fn backup_and_create() -> anyhow::Result<Self> {
+        let path = config_path()?;
+        if path.exists() {
+            fs::rename(&path, path.with_extension("json.bak"))?;
+        }
+        Self::create()
+    }
+
+    fn create() -> anyhow::Result<Self> {
+        let name = hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "deskcross".into());
+        let cfg = Self::new(Uuid::new_v4().to_string(), name);
         cfg.save()?;
         Ok(cfg)
     }
 
+    /// 先写临时文件再改名，中途崩溃也不会留下半个配置。调用时要持有配置锁。
     pub fn save(&self) -> anyhow::Result<()> {
         let path = config_path()?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(&tmp, &path)?;
         Ok(())
     }
 
     pub fn data_dir() -> anyhow::Result<PathBuf> {
+        // 测试不能碰用户的真实配置；每个线程一个目录，互不影响
+        if cfg!(test) {
+            return Ok(std::env::temp_dir()
+                .join(format!("deskcross-test-{}", std::process::id()))
+                .join(format!("{:?}", std::thread::current().id())));
+        }
         let dirs = ProjectDirs::from("app", "DeskCross", "DeskCross")
             .context("cannot resolve config directory")?;
         Ok(dirs.config_dir().to_path_buf())
@@ -156,18 +184,14 @@ impl Config {
 
     pub fn ensure_local_screen(&mut self) {
         let (width, height) = crate::platform::screen_size();
-        self.layout.upsert_screen(crate::layout::Screen {
+        self.layout.upsert_screen(Screen {
             id: self.id.clone(),
             name: self.name.clone(),
             width,
             height,
             os: crate::platform::os_name().into(),
-            col: 0,
-            row: 0,
-            x: 0,
-            y: 0,
+            ..Screen::default()
         });
-        self.layout.rebuild_links();
     }
 
     /// 后设定的主机覆盖先设定的，时间相同再按 id 定序，保证各台电脑结论一致。返回是否发生变化。
@@ -205,8 +229,8 @@ impl Config {
     }
 
     /// 本机改过布局后抬高版本，之后同步以这次修改为准。
-    pub fn bump_layout(&mut self, now: u64) {
-        self.layout_at = now.max(self.layout_at + 1);
+    pub fn bump_layout(&mut self) {
+        self.layout_at = now_ms().max(self.layout_at + 1);
         self.layout_writer = self.id.clone();
     }
 
@@ -235,6 +259,13 @@ impl Config {
     }
 }
 
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn config_path() -> anyhow::Result<PathBuf> {
     Ok(Config::data_dir()?.join("config.json"))
 }
@@ -242,61 +273,27 @@ fn config_path() -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Screen;
+
+    fn screen(id: &str, x: i32) -> Screen {
+        Screen { id: id.into(), name: id.into(), width: 100, height: 100, x, ..Screen::default() }
+    }
 
     fn sample(primary_id: &str) -> Config {
-        let mut cfg = Config {
-            id: "local".into(),
-            name: "local".into(),
-            port: 3333,
-            clipboard: true,
-            discoverable: true,
-            layout: Layout::default(),
-            trusted: Vec::new(),
-            language: crate::i18n::LanguagePref::System,
-            primary_id: primary_id.into(),
-            primary_at: 0,
-            canvas_pan_x: 0.0,
-            canvas_pan_y: 0.0,
-            removed: Vec::new(),
-            layout_at: 0,
-            layout_writer: String::new(),
-            last_server_addr: String::new(),
-        };
-        cfg.layout.screens.push(Screen {
-            id: "local".into(),
-            name: "local".into(),
-            width: 100,
-            height: 100,
-            os: "linux".into(),
-            col: 0,
-            row: 0,
-            x: 0,
-            y: 0,
-        });
-        cfg.layout.screens.push(Screen {
-            id: "mac".into(),
-            name: "mac".into(),
-            width: 100,
-            height: 100,
-            os: "macos".into(),
-            col: 0,
-            row: 0,
-            x: 200,
-            y: 0,
-        });
-        cfg.layout.screens.push(Screen {
-            id: "mac-sim".into(),
-            name: "mac-sim".into(),
-            width: 100,
-            height: 100,
-            os: "linux".into(),
-            col: 0,
-            row: 0,
-            x: 0,
-            y: 0,
-        });
+        let mut cfg = Config::new("local".into(), "local".into());
+        cfg.primary_id = primary_id.into();
+        cfg.layout.screens = vec![screen("local", 0), screen("mac", 200), screen("mac-sim", 0)];
         cfg
+    }
+
+    #[test]
+    fn unreadable_config_is_kept_as_backup() {
+        let path = config_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{ broken").unwrap();
+        assert!(Config::load_or_create().is_err());
+        let fresh = Config::backup_and_create().unwrap();
+        assert_eq!(fs::read_to_string(path.with_extension("json.bak")).unwrap(), "{ broken");
+        assert_eq!(Config::load_or_create().unwrap().id, fresh.id);
     }
 
     #[test]
@@ -329,17 +326,7 @@ mod tests {
         let mut cfg = sample("mac");
         cfg.forget_computer("mac-sim");
         let mut stale = cfg.layout.clone();
-        stale.screens.push(Screen {
-            id: "mac-sim".into(),
-            name: "mac-sim".into(),
-            width: 100,
-            height: 100,
-            os: "linux".into(),
-            col: 0,
-            row: 0,
-            x: 0,
-            y: 0,
-        });
+        stale.screens.push(screen("mac-sim", 0));
         cfg.apply_primary_layout(stale);
         assert!(!cfg.layout.screens.iter().any(|screen| screen.id == "mac-sim"));
     }
@@ -397,17 +384,7 @@ mod tests {
         let without = cfg.layout.clone();
         cfg.apply_primary_layout(without);
         let mut added = cfg.layout.clone();
-        added.screens.push(Screen {
-            id: "mac-sim".into(),
-            name: "mac-sim".into(),
-            width: 100,
-            height: 100,
-            os: "linux".into(),
-            col: 0,
-            row: 0,
-            x: 0,
-            y: 0,
-        });
+        added.screens.push(screen("mac-sim", 0));
         cfg.apply_primary_layout(added);
         assert!(cfg.layout.screens.iter().any(|screen| screen.id == "mac-sim"));
     }

@@ -1,3 +1,4 @@
+use crate::engine::Status;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -135,6 +136,8 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::NoLogs) => "No log entries yet. Status changes appear here after you start sharing or connect.",
         (Lang::Zh, Key::LogHint) => "最近的连接和切换记录。",
         (Lang::En, Key::LogHint) => "Recent connection and switching events.",
+        (Lang::Zh, Key::ConfigReset) => "配置文件无法读取，已改用新配置，原文件保留为 config.json.bak。",
+        (Lang::En, Key::ConfigReset) => "The settings file could not be read. New settings are in use and the old file was kept as config.json.bak.",
         (Lang::Zh, Key::Error) => "错误",
         (Lang::En, Key::Error) => "Error",
         (Lang::Zh, Key::UnknownOs) => "电脑",
@@ -186,57 +189,33 @@ pub enum Key {
     MacPerm,
     NoLogs,
     LogHint,
+    ConfigReset,
     Error,
     UnknownOs,
 }
 
-pub fn status(lang: Lang, raw: &str) -> String {
-    if let Some(name) = raw.strip_prefix("status.peer_connected:") {
-        return match lang {
-            Lang::Zh => format!("{name} 已连接"),
-            Lang::En => format!("{name} connected"),
-        };
-    }
-    if let Some(name) = raw.strip_prefix("status.peer_disconnected:") {
-        return match lang {
-            Lang::Zh => format!("{name} 已断开"),
-            Lang::En => format!("{name} disconnected"),
-        };
-    }
-    if let Some(err) = raw.strip_prefix("status.stopped_err:") {
-        return match lang {
-            Lang::Zh => format!("已停止: {err}"),
-            Lang::En => format!("Stopped: {err}"),
-        };
-    }
-    if let Some(err) = raw.strip_prefix("status.connect_err:") {
-        return match lang {
-            Lang::Zh => format!("连接失败: {err}"),
-            Lang::En => format!("Connection failed: {err}"),
-        };
-    }
-    match raw {
-        "status.idle" => pick(lang, "未启动", "Not started"),
-        "status.stopped" => pick(lang, "已停止", "Stopped"),
-        "status.started" => pick(lang, "已启动，等待连接", "Started, waiting for connections"),
-        "status.primary_changed" => pick(lang, "主机已切换", "Primary computer changed"),
-        "status.released" => pick(lang, "已收回键鼠", "Keyboard and mouse returned"),
-        "status.controlling" => pick(
-            lang,
-            "正在控制另一台电脑，按 Ctrl+Alt+Shift+Esc 收回",
-            "Controlling another computer. Press Ctrl+Alt+Shift+Esc to return",
+pub fn status(lang: Lang, status: &Status) -> String {
+    let (zh, en) = match status {
+        Status::PeerConnected(name) => (format!("{name} 已连接"), format!("{name} connected")),
+        Status::PeerDisconnected(name) => (format!("{name} 已断开"), format!("{name} disconnected")),
+        Status::Failed(err) => (format!("已停止: {err}"), format!("Stopped: {err}")),
+        Status::ConnectFailed(err) => (format!("连接失败: {err}"), format!("Connection failed: {err}")),
+        Status::PortFailed(err) => (format!("端口未更改: {err}"), format!("Port not changed: {err}")),
+        Status::Idle => ("未启动".into(), "Not started".into()),
+        Status::Stopped => ("已停止".into(), "Stopped".into()),
+        Status::Started => ("已启动，等待连接".into(), "Started, waiting for connections".into()),
+        Status::PrimaryChanged => ("主机已切换".into(), "Primary computer changed".into()),
+        Status::Released => ("已收回键鼠".into(), "Keyboard and mouse returned".into()),
+        Status::Controlling => (
+            "正在控制另一台电脑，按 Ctrl+Alt+Shift+Esc 收回".into(),
+            "Controlling another computer. Press Ctrl+Alt+Shift+Esc to return".into(),
         ),
-        "status.being_controlled" => pick(lang, "正在接受远程键鼠", "Receiving remote keyboard and mouse"),
-        "status.remote_ended" => pick(lang, "远程控制已结束", "Remote control ended"),
-        "status.local" => pick(lang, "本机", "This computer"),
-        other => other.to_string(),
-    }
-}
-
-fn pick(lang: Lang, zh: &'static str, en: &'static str) -> String {
+        Status::BeingControlled => ("正在接受远程键鼠".into(), "Receiving remote keyboard and mouse".into()),
+        Status::RemoteEnded => ("远程控制已结束".into(), "Remote control ended".into()),
+    };
     match lang {
-        Lang::Zh => zh.into(),
-        Lang::En => en.into(),
+        Lang::Zh => zh,
+        Lang::En => en,
     }
 }
 

@@ -106,9 +106,9 @@ pub fn select(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     }
 }
 
-/// 导航图标；`page` 为 `None` 时绘制应用 Logo。
+/// 导航图标。
 pub struct Icon {
-    pub page: Option<Page>,
+    pub page: Page,
     pub color: Color,
 }
 
@@ -124,79 +124,33 @@ impl Program<Message> for Icon {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        // Logo：与 assets/deskcross.svg 一致，坐标按 256 画布换算
-        if self.page.is_none() {
-            let k = bounds.width / 256.0;
-            let at = |x: f32, y: f32| Point::new(x * k, y * k);
-            let screen = Size::new(128.0 * k, 94.0 * k);
-            frame.fill(
-                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), (58.0 * k).into()),
-                canvas::gradient::Linear::new(Point::ORIGIN, at(256.0, 256.0))
-                    .add_stop(0.0, Color::from_rgb8(139, 123, 255))
-                    .add_stop(1.0, Color::from_rgb8(69, 52, 201)),
-            );
-            frame.fill(
-                &Path::rounded_rectangle(at(38.0, 52.0), screen, (18.0 * k).into()),
-                Color { a: 0.38, ..self.color },
-            );
-            frame.fill(
-                &Path::rounded_rectangle(at(90.0, 108.0), screen, (18.0 * k).into()),
-                self.color,
-            );
-            let pointer = Path::new(|p| {
-                p.move_to(at(124.0, 92.0));
-                for (x, y) in [
-                    (124.0, 184.0),
-                    (147.0, 163.0),
-                    (163.0, 199.0),
-                    (182.0, 191.0),
-                    (166.0, 156.0),
-                    (197.0, 154.0),
-                ] {
-                    p.line_to(at(x, y));
-                }
-                p.close();
-            });
-            frame.fill(&pointer, Color::from_rgb8(42, 31, 143));
-            frame.stroke(
-                &pointer,
-                Stroke {
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                        .with_width(10.0 * k)
-                        .with_color(self.color)
-                },
-            );
-            return vec![frame.into_geometry()];
-        }
         let stroke = Stroke {
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default().with_width(1.6).with_color(self.color)
         };
         let path = Path::new(|p| match self.page {
-            None => {}
-            Some(Page::Layout) => {
+            Page::Layout => {
                 p.rounded_rectangle(Point::new(2.0, 3.0), Size::new(14.0, 9.5), 2.0.into());
                 p.move_to(Point::new(9.0, 12.5));
                 p.line_to(Point::new(9.0, 15.5));
                 p.move_to(Point::new(6.0, 15.5));
                 p.line_to(Point::new(12.0, 15.5));
             }
-            Some(Page::Connections) => {
+            Page::Connections => {
                 p.circle(Point::new(5.0, 13.0), 2.8);
                 p.circle(Point::new(13.0, 5.0), 2.8);
                 p.move_to(Point::new(7.2, 10.8));
                 p.line_to(Point::new(10.8, 7.2));
             }
-            Some(Page::General) => {
+            Page::General => {
                 for (y, knob) in [(4.0, 11.5), (9.0, 6.0), (14.0, 10.0)] {
                     p.move_to(Point::new(2.0, y));
                     p.line_to(Point::new(16.0, y));
                     p.circle(Point::new(knob, y), 1.8);
                 }
             }
-            Some(Page::Log) => {
+            Page::Log => {
                 for y in [4.5, 9.0, 13.5] {
                     p.move_to(Point::new(2.5, y));
                     p.line_to(Point::new(2.6, y));

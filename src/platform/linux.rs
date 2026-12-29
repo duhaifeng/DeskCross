@@ -1,16 +1,20 @@
 use super::CaptureHandle;
-use crate::input::InputEvent;
+use crate::input::{InputEvent, KEY_LEFTCTRL};
 use anyhow::{anyhow, Context, Result};
 use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, Device, EventSummary, EventType,
     InputEvent as Ev, KeyCode, RelativeAxisCode, UinputAbsSetup,
 };
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const VIRTUAL_PREFIX: &str = "DeskCross Virtual";
@@ -18,6 +22,8 @@ const VIRTUAL_PREFIX: &str = "DeskCross Virtual";
 const PAD_SPEED: f32 = 1.5;
 /// 双指移动多少像素算滚动一格
 const SCROLL_STEP: f32 = 30.0;
+/// 多久检查一次新插入的键鼠
+const RESCAN: Duration = Duration::from_secs(2);
 
 /// 是否正在控制另一台电脑
 static GRAB: AtomicBool = AtomicBool::new(false);
@@ -25,6 +31,74 @@ static GRAB: AtomicBool = AtomicBool::new(false);
 static CURSOR: Mutex<(i32, i32)> = Mutex::new((0, 0));
 /// (虚拟键盘, 虚拟指针)
 static VIRT: Mutex<Option<(VirtualDevice, VirtualDevice)>> = Mutex::new(None);
+/// 注入时改写输入法切换键；对调选项在创建虚拟键盘时读取一次
+static IME_REWRITE: Mutex<SwapImeRewrite> = Mutex::new(SwapImeRewrite {
+    swap: false,
+    held_ctrl: false,
+    rewritten: false,
+});
+
+const KEY_SPACE: u32 = 57;
+const KEY_LEFTMETA: u32 = 125;
+
+/// 本机若对调了左右 Ctrl/Win，远程 LeftCtrl+Space 会被系统当成 Super+Space，输入法收不到切换键。
+struct SwapImeRewrite {
+    swap: bool,
+    held_ctrl: bool,
+    rewritten: bool,
+}
+
+impl SwapImeRewrite {
+    fn new(swap: bool) -> Self {
+        Self { swap, held_ctrl: false, rewritten: false }
+    }
+
+    fn feed(&mut self, code: u32, pressed: bool) -> Vec<(u32, bool)> {
+        if !self.swap {
+            return vec![(code, pressed)];
+        }
+        match (code, pressed) {
+            (KEY_LEFTCTRL, true) => {
+                self.held_ctrl = true;
+                vec![(code, true)]
+            }
+            (KEY_LEFTCTRL, false) => {
+                self.held_ctrl = false;
+                if self.rewritten {
+                    self.rewritten = false;
+                    vec![(KEY_LEFTMETA, false)]
+                } else {
+                    vec![(code, false)]
+                }
+            }
+            (KEY_SPACE, true) if self.held_ctrl && !self.rewritten => {
+                self.rewritten = true;
+                vec![(KEY_LEFTCTRL, false), (KEY_LEFTMETA, true), (KEY_SPACE, true)]
+            }
+            (KEY_SPACE, false) if self.rewritten => {
+                self.rewritten = false;
+                vec![(KEY_SPACE, false), (KEY_LEFTMETA, false), (KEY_LEFTCTRL, true)]
+            }
+            _ => vec![(code, pressed)],
+        }
+    }
+}
+
+fn xkb_swaps_lwin_lctl() -> bool {
+    let hit = |text: &str| text.contains("ctrl:swap_lwin_lctl");
+    if let Ok(out) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.input-sources", "xkb-options"])
+        .output()
+    {
+        if hit(&String::from_utf8_lossy(&out.stdout)) {
+            return true;
+        }
+    }
+    if fs::read_to_string("/etc/default/keyboard").is_ok_and(|text| hit(&text)) {
+        return true;
+    }
+    std::env::var("XKB_DEFAULT_OPTIONS").is_ok_and(|v| hit(&v))
+}
 
 struct Source {
     dev: Device,
@@ -47,11 +121,8 @@ struct Pad {
 
 pub fn screen_size() -> (u32, u32) {
     if let Ok(infos) = display_info::DisplayInfo::all() {
-        if let Some(d) = infos.into_iter().find(|d| d.is_primary).or_else(|| {
-            display_info::DisplayInfo::all()
-                .ok()
-                .and_then(|v| v.into_iter().next())
-        }) {
+        // Wayland 下没有主屏标记，取第一块
+        if let Some(d) = infos.iter().find(|d| d.is_primary).or(infos.first()) {
             return (d.width, d.height);
         }
     }
@@ -74,25 +145,32 @@ pub fn start_capture(tx: mpsc::UnboundedSender<InputEvent>) -> Result<CaptureHan
 }
 
 fn capture_loop(tx: mpsc::UnboundedSender<InputEvent>, running: Arc<AtomicBool>, size: (u32, u32)) {
-    let mut sources = open_sources(size.0);
+    let mut sources = Vec::new();
+    let mut seen = HashSet::new();
+    let mut scanned: Option<Instant> = None;
     while running.load(Ordering::SeqCst) {
-        if sources.is_empty() {
-            thread::sleep(Duration::from_millis(500));
-            sources = open_sources(size.0);
-            continue;
+        if scanned.is_none_or(|at| at.elapsed() >= RESCAN) {
+            // 调用本文件的 open_new_sources：重新插上或重连的键鼠也要接着采集
+            open_new_sources(&mut sources, &mut seen, size.0);
+            scanned = Some(Instant::now());
         }
         let remote = GRAB.load(Ordering::SeqCst);
         sync_grab(&mut sources, remote);
         let mut any = false;
-        for Source { dev, pad, .. } in sources.iter_mut() {
-            let Ok(events) = dev.fetch_events() else { continue };
+        sources.retain_mut(|Source { dev, pad, .. }| {
+            let events = match dev.fetch_events() {
+                Ok(events) => events,
+                // 其他错误说明设备已拔掉
+                Err(err) => return matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+            };
             for ev in events {
                 any = true;
                 if let Some(out) = map_event(ev, pad.as_mut(), &mut CURSOR.lock(), size, remote) {
                     let _ = tx.send(out);
                 }
             }
-        }
+            true
+        });
         if !any {
             thread::sleep(Duration::from_millis(2));
         }
@@ -121,11 +199,12 @@ fn sync_grab(sources: &mut [Source], want: bool) {
     }
 }
 
-fn open_sources(screen_width: u32) -> Vec<Source> {
-    let mut out = Vec::new();
+/// 打开还没处理过的键鼠设备。`seen` 带上 inode，同名节点重新创建后会被当成新设备。
+fn open_new_sources(sources: &mut Vec<Source>, seen: &mut HashSet<(PathBuf, u64)>, screen_width: u32) {
     let Ok(entries) = fs::read_dir("/dev/input") else {
-        return out;
+        return;
     };
+    let mut present = HashSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -134,7 +213,15 @@ fn open_sources(screen_width: u32) -> Vec<Source> {
         if !name.starts_with("event") {
             continue;
         }
-        let Ok(dev) = Device::open(&path) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        let node = (path, meta.ino());
+        present.insert(node.clone());
+        if seen.contains(&node) {
+            continue;
+        }
+        // 刚插上时权限可能还没就绪，打不开就留到下次再试
+        let Ok(dev) = Device::open(&node.0) else { continue };
+        seen.insert(node);
         // 自己创建的虚拟设备不能读取，也不能独占
         if dev.name().is_some_and(|n| n.starts_with(VIRTUAL_PREFIX)) {
             continue;
@@ -158,9 +245,9 @@ fn open_sources(screen_width: u32) -> Vec<Source> {
                 ..Pad::default()
             });
         let _ = dev.set_nonblocking(true);
-        out.push(Source { dev, grabbed: false, pad });
+        sources.push(Source { dev, grabbed: false, pad });
     }
-    out
+    seen.retain(|node| present.contains(node));
 }
 
 fn motion(delta: (i32, i32), cursor: &mut (i32, i32), size: (u32, u32), remote: bool) -> InputEvent {
@@ -269,6 +356,8 @@ pub fn prepare() -> Result<()> {
         .build()
         .context(HINT)?;
     *virt = Some((keyboard, pointer));
+    drop(virt);
+    *IME_REWRITE.lock() = SwapImeRewrite::new(xkb_swaps_lwin_lctl());
     Ok(())
 }
 
@@ -299,7 +388,13 @@ pub fn inject(event: InputEvent) -> Result<()> {
         InputEvent::Wheel { dx, dy } => {
             pointer.emit(&[rel(RelativeAxisCode::REL_WHEEL, dy), rel(RelativeAxisCode::REL_HWHEEL, dx)])?
         }
-        InputEvent::Key { code, pressed } => keyboard.emit(&[key(code as u16, pressed)])?,
+        InputEvent::Key { code, pressed } => {
+            // 调用本文件的 SwapImeRewrite::feed：对调 Ctrl/Win 时把输入法切换键改注回去
+            let seq = IME_REWRITE.lock().feed(code, pressed);
+            for (c, p) in seq {
+                keyboard.emit(&[key(c as u16, p)])?;
+            }
+        }
     }
     Ok(())
 }
@@ -329,6 +424,45 @@ mod tests {
 
     fn abs(code: AbsoluteAxisCode, value: i32) -> Ev {
         Ev::new(EventType::ABSOLUTE.0, code.0, value)
+    }
+
+    fn feed_all(swap: bool, keys: &[(u32, bool)]) -> Vec<(u32, bool)> {
+        let mut rewrite = SwapImeRewrite::new(swap);
+        keys.iter().flat_map(|&(code, pressed)| rewrite.feed(code, pressed)).collect()
+    }
+
+    #[test]
+    fn swapped_ctrl_space_is_injected_as_meta_space() {
+        // 本机 xkb 对调左右 Ctrl/Win 后，LeftCtrl+Space 必须改注成 LeftMeta+Space，Fcitx 才能收到 Ctrl+Space
+        assert_eq!(
+            feed_all(true, &[(29, true), (57, true), (57, false), (29, false)]),
+            vec![
+                (29, true),
+                (29, false),
+                (125, true),
+                (57, true),
+                (57, false),
+                (125, false),
+                (29, true),
+                (29, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn swapped_ctrl_letter_and_meta_space_stay_unchanged() {
+        assert_eq!(
+            feed_all(true, &[(29, true), (46, true), (46, false), (29, false)]),
+            vec![(29, true), (46, true), (46, false), (29, false)]
+        );
+        assert_eq!(
+            feed_all(true, &[(125, true), (57, true), (57, false), (125, false)]),
+            vec![(125, true), (57, true), (57, false), (125, false)]
+        );
+        assert_eq!(
+            feed_all(false, &[(29, true), (57, true), (57, false), (29, false)]),
+            vec![(29, true), (57, true), (57, false), (29, false)]
+        );
     }
 
     #[test]
@@ -366,5 +500,30 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             assert!(sources[0].dev.fetch_events().unwrap().count() > 0);
         }
+    }
+
+    /// 需要 /dev/uinput 权限：`cargo test -- --ignored`。拔掉再插上的键盘要能重新被采集。
+    #[test]
+    #[ignore]
+    fn replugged_keyboard_is_picked_up_again() {
+        let plug = || {
+            let keys: AttributeSet<KeyCode> = [KeyCode::KEY_A].into_iter().collect();
+            let virt = VirtualDevice::builder().unwrap().name("dc-replug").with_keys(&keys).unwrap().build().unwrap();
+            thread::sleep(Duration::from_millis(500));
+            virt
+        };
+        let count = |sources: &[Source]| sources.iter().filter(|s| s.dev.name() == Some("dc-replug")).count();
+        let (mut sources, mut seen) = (Vec::new(), HashSet::new());
+        let first = plug();
+        open_new_sources(&mut sources, &mut seen, 1920);
+        open_new_sources(&mut sources, &mut seen, 1920);
+        assert_eq!(count(&sources), 1);
+        drop(first);
+        thread::sleep(Duration::from_millis(500));
+        sources.retain_mut(|s| s.dev.fetch_events().is_ok() || s.dev.name() != Some("dc-replug"));
+        assert_eq!(count(&sources), 0);
+        let _second = plug();
+        open_new_sources(&mut sources, &mut seen, 1920);
+        assert_eq!(count(&sources), 1);
     }
 }

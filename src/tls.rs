@@ -32,6 +32,8 @@ impl Identity {
         if cert_path.exists() && key_path.exists() {
             let cert_der = fs::read(&cert_path)?;
             let key_der = fs::read(&key_path)?;
+            // 旧版本写出的私钥所有用户可读，这里一并收紧
+            restrict_to_owner(&key_path)?;
             return Ok(Self {
                 fingerprint: fingerprint_of(&cert_der),
                 cert_der,
@@ -48,6 +50,7 @@ impl Identity {
         let key_der = key.serialize_der();
         fs::write(&cert_path, &cert_der)?;
         fs::write(&key_path, &key_der)?;
+        restrict_to_owner(&key_path)?;
         Ok(Self {
             fingerprint: fingerprint_of(&cert_der),
             cert_der,
@@ -78,6 +81,15 @@ impl Identity {
         cfg.alpn_protocols = vec![b"deskcross/1".to_vec()];
         Ok(TlsConnector::from(Arc::new(cfg)))
     }
+}
+
+/// 私钥只允许当前用户读写；Windows 的用户目录默认已经隔离。
+fn restrict_to_owner(path: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 pub fn fingerprint_of(cert_der: &[u8]) -> String {

@@ -293,8 +293,34 @@ pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
     Ok(())
 }
 
+/// 控制对方时关掉本机全局快捷键，否则 Control+Space、Command+Space 会被输入法和聚焦搜索吃掉。
+fn set_system_hotkeys(grab: bool) {
+    unsafe {
+        let conn = dlsym_first(&[b"_CGSDefaultConnection\0", b"CGSDefaultConnection\0"]);
+        let set = dlsym_first(&[b"CGSSetGlobalHotKeyOperatingMode\0"]);
+        if conn.is_null() || set.is_null() {
+            return;
+        }
+        let cid = std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(conn)();
+        let mode = if grab { 1 } else { 0 };
+        let _ = std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(i32, i32) -> i32>(set)(cid, mode);
+    }
+}
+
+fn dlsym_first(names: &[&[u8]]) -> *mut libc::c_void {
+    for name in names {
+        let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const _) };
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    std::ptr::null_mut()
+}
+
 pub fn grab_local_input(grab: bool) -> Result<()> {
     GRAB.store(grab, Ordering::SeqCst);
+    // 调用本文件的 set_system_hotkeys：接管期间把系统快捷键交给事件监听
+    set_system_hotkeys(grab);
     // 控制对方时让本机光标停住，移动量仍能从事件里读到
     CGDisplay::associate_mouse_and_mouse_cursor_position(!grab).map_err(|e| anyhow!("cannot lock cursor: {e}"))
 }

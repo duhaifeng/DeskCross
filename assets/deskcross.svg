@@ -4,9 +4,14 @@
       <stop offset="0" stop-color="#8b7bff"/>
       <stop offset="1" stop-color="#4534c9"/>
     </linearGradient>
+    <clipPath id="back">
+      <rect x="36" y="54" width="126" height="92" rx="18"/>
+    </clipPath>
   </defs>
   <rect width="256" height="256" rx="58" fill="url(#bg)"/>
-  <rect x="38" y="52" width="128" height="94" rx="18" fill="#fff" fill-opacity="0.38"/>
-  <rect x="90" y="108" width="128" height="94" rx="18" fill="#fff"/>
-  <path d="M124 92V184L147 163L163 199L182 191L166 156L197 154Z" fill="#2a1f8f" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
+  <rect x="36" y="54" width="126" height="92" rx="18" fill="#fff" fill-opacity="0.42"/>
+  <rect x="94" y="110" width="126" height="92" rx="18" fill="#fff" fill-opacity="0.42"/>
+  <g clip-path="url(#back)">
+    <rect x="94" y="110" width="126" height="92" rx="18" fill="#fff"/>
+  </g>
 </svg>
